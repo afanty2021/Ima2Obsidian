@@ -71,6 +71,12 @@ def _patch_common(monkeypatch):
     monkeypatch.setattr(ima_ax_extractor, "cmd_w_close", lambda **_kw: None)
     monkeypatch.setattr(ima_ax_extractor, "scroll_down", lambda *_a: None)
     monkeypatch.setattr(ima_ax_extractor.time, "sleep", lambda _s: None)
+    # 轻量梯级（Phase 2）的前置复核走 run_cua_call 有界直读：本文件既有用例
+    # 全部钉「回落重启自愈」路径的语义（预算/宽限/中止），桩为 None=读不到
+    # → 轻量无从发力直接放弃 → 确定性地回落重启。不桩会打真实 daemon，靠
+    # window_id_not_found 侥幸走同一路径。轻量路径本身由 test_light_revive.py 钉。
+    monkeypatch.setattr(ima_ax_extractor, "run_cua_call",
+                        lambda tool, params, timeout=30: None)
 
 
 def test_wedged_at_page_start_aborts_without_clicks(temp_db, monkeypatch):
@@ -353,6 +359,9 @@ def test_wedge_heal_mid_card_resumes_and_retries_card(temp_db, monkeypatch):
 
     monkeypatch.setattr(ima_ax_extractor, "MAX_PAGES", 2)
     monkeypatch.setattr(ima_ax_extractor, "MAX_WEDGE_RESTARTS_PER_KB", 5)
+    # 轻量前置复核直读桩为 None（读不到 → 轻量放弃 → 本用例钉的回落重启路径）
+    monkeypatch.setattr(ima_ax_extractor, "run_cua_call",
+                        lambda tool, params, timeout=30: None)
     monkeypatch.setattr(ima_ax_extractor, "close_all_article_tabs", lambda: 0)
     monkeypatch.setattr(ima_ax_extractor, "WAIT_CLICK_LOAD", 0)
     monkeypatch.setattr(ima_ax_extractor, "_kb_visible_in_any_window", lambda _kb: True)
@@ -536,6 +545,8 @@ def test_two_heals_in_one_walk_accumulate_budget_and_resume(temp_db, monkeypatch
 
     monkeypatch.setattr(ima_ax_extractor, "MAX_PAGES", 6)
     monkeypatch.setattr(ima_ax_extractor, "MAX_WEDGE_RESTARTS_PER_KB", 5)
+    monkeypatch.setattr(ima_ax_extractor, "run_cua_call",
+                        lambda tool, params, timeout=30: None)  # 轻量放弃→钉重启路径
     monkeypatch.setattr(ima_ax_extractor, "WAIT_CLICK_LOAD", 0)
     monkeypatch.setattr(ima_ax_extractor, "WAIT_AFTER_CLOSE", 0)
     monkeypatch.setattr(ima_ax_extractor, "WAIT_SCROLL", 0)
@@ -616,6 +627,8 @@ def test_heal_budget_exact_exhaustion_boundary(temp_db, monkeypatch):
 
     monkeypatch.setattr(ima_ax_extractor, "MAX_PAGES", 6)
     monkeypatch.setattr(ima_ax_extractor, "MAX_WEDGE_RESTARTS_PER_KB", 2)
+    monkeypatch.setattr(ima_ax_extractor, "run_cua_call",
+                        lambda tool, params, timeout=30: None)  # 轻量放弃→钉重启路径
     monkeypatch.setattr(ima_ax_extractor, "WAIT_CLICK_LOAD", 0)
     monkeypatch.setattr(ima_ax_extractor, "WAIT_AFTER_CLOSE", 0)
     monkeypatch.setattr(ima_ax_extractor, "WAIT_SCROLL", 0)
@@ -702,6 +715,8 @@ def test_second_heal_during_active_grace_reassigns_descent_budget(temp_db, monke
 
     monkeypatch.setattr(ima_ax_extractor, "MAX_PAGES", 15)
     monkeypatch.setattr(ima_ax_extractor, "MAX_WEDGE_RESTARTS_PER_KB", 5)
+    monkeypatch.setattr(ima_ax_extractor, "run_cua_call",
+                        lambda tool, params, timeout=30: None)  # 轻量放弃→钉重启路径
     monkeypatch.setattr(ima_ax_extractor, "WAIT_CLICK_LOAD", 0)
     monkeypatch.setattr(ima_ax_extractor, "WAIT_AFTER_CLOSE", 0)
     monkeypatch.setattr(ima_ax_extractor, "WAIT_SCROLL", 0)

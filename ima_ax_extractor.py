@@ -15,6 +15,7 @@ IMA AI 知识库文章 URL 提取器 — AX Tree 版本
 import argparse
 import asyncio
 import json
+import os
 import re
 import sqlite3
 from contextlib import closing
@@ -32,6 +33,7 @@ from ima_common import (
     detect_deleted_reason, mark_dead_title, load_dead_titles,
     cua_call, cua_click, cua_element_action, cua_bring_to_front,
     remember_window_elements, element_token_for, driver_error_code,
+    rotate_cua_session,
 )
 
 # ==================== 配置 ====================
@@ -50,6 +52,9 @@ MAX_CONSECUTIVE_SEEN = 2
 MAX_ZERO_NEW_WALK_PAGES = 3
 # 单库提取中 AX 脱落自愈（重启 ima + 重新导航）的次数上限，耗尽才中止本库
 MAX_WEDGE_RESTARTS_PER_KB = 5
+# 单库轻量复活（换 session / hide+show / 最小化往返，秒级、原位续走）次数上限；
+# 与上面的重启自愈双轨记账——轻量便宜可宽，重启昂贵保持收紧
+MAX_LIGHT_REVIVES_PER_KB = 20
 # 单轮运行内同一标题允许的 URL 提取失败次数上限：分页重叠会让同一张失败卡在
 # 每个页迭代都被重试（2026-09-21 实证单篇违规文磨 17 次 × ~1.5 分钟）。cap=2
 # 仍给 AX 瞬时故障一次跨页翻案机会；永久性失败（微信拦截页）另走 dead 标记。
@@ -126,6 +131,52 @@ def _read_main_window_md() -> str:
         return (st or {}).get("tree_markdown", "")
     except Exception:
         return ""
+
+
+# ==================== wedge 轻量复活梯级（Phase 2）====================
+#
+# 梯级组成刻意阻塞于 Phase 1 实验（wedge_lab.py，计划 Task 1 Step 6）：
+# 初值只含 R0；R1（hide+show）/R2（最小化往返）待实验结论定稿，生产通道
+# 须走 cliclick 键（Cmd+H/Cmd+M，与生产 cmd-W 同通道）或经 launchd 验证的
+# osascript（计划 Task 1 Step 6 门槛，评审 I1——交互式实验通过 ≠ launchd
+# 通过）。实验后仅改 _LIGHT_REVIVE_RUNGS 列表即可插入/排序 rung，不改
+# _light_revive 本体。
+#
+# rung 契约：(pid, window_id, kb_name) -> Optional[(pid, window_id)]——
+# 执行一类复活动作并返回复活后主窗句柄（动作失败/定位不到窗口返回 None）；
+# 函数可带 rung_label 属性作日志标识（缺省用 __name__）。健康校验
+# （state 健康 + KB 漂移守卫 + parse 非空）统一由 extract_articles 内的
+# _light_revive 完成，rung 不自带校验。
+
+# R0 session 标签递增序号：防轮换回旧标签（旧标签的驱动端缓存可能仍活着）
+_SESSION_ROTATE_SEQ = 0
+
+
+def _light_rung_r0(pid, window_id, kb_name):
+    """R0：主动轮换 cua session 标签（秒级、不动 app 进程、不换窗口身份）。
+
+    驱动端按 session 缓存窗口/元素快照（fab34eb 语义），换标签强制下一读
+    全量重建——直接检验「wedge 载体在 driver 侧缓存」假说。R0 的动作只
+    作用于 driver 侧、窗口身份不变：直接返回传入句柄，刻意不做机身内重
+    枚举——get_ima_main_window 对每个候选窗做默认 30s 超时的 state 读
+    （_is_article_tab_window），脱落态单次可挂满 30s，恰在 R0 失败形态
+    （系统级死亡）下最需要界（终审 I-1：最坏单次失败 R0 ≈ 10+30×候选+10，
+    与要消除的重启成本同量级）。成功后的统一刷新由调用点的
+    _heal_and_refresh 负责（复活成功即树健康，枚举读快）；句柄意外 stale
+    时 10s 有界校验读返 None → 回落重启＝现状。若 wedge_lab 实验显示新
+    session 下窗口身份会变（identity_changed），rung 定稿时须补轻量重
+    枚举（list_windows + 面积，不带逐窗 state 读）。
+    """
+    global _SESSION_ROTATE_SEQ
+    _SESSION_ROTATE_SEQ += 1
+    rotate_cua_session(f"ima-{os.getpid()}-{_SESSION_ROTATE_SEQ}")
+    return pid, window_id
+
+
+_light_rung_r0.rung_label = "R0"
+
+# 复活梯级（有序：先试胜出概率高/成本低的 rung）。R1/R2 插槽见上方注释。
+_LIGHT_REVIVE_RUNGS = [_light_rung_r0]
 
 
 # ==================== URL 规范化 ====================
@@ -274,7 +325,7 @@ def get_stats() -> Dict:
 
 # ==================== cua-driver ====================
 
-def run_cua_call(tool: str, params: Dict) -> Optional[Dict]:
+def run_cua_call(tool: str, params: Dict, timeout: int = 30) -> Optional[Dict]:
     """
     调用 cua-driver tool，统一处理三种成功响应与失败：
 
@@ -290,7 +341,7 @@ def run_cua_call(tool: str, params: Dict) -> Optional[Dict]:
     cua-driver 静默成功时误判失败，触发不必要的 AX Tree re-fetch。
     """
     try:
-        output = cua_call(tool, params)
+        output = cua_call(tool, params, timeout=timeout)
     except (RuntimeError, subprocess.TimeoutExpired) as e:
         # 带上驱动侧结构化错误码（stdout 里）：裸 "exit 1" 曾把
         # screenshot_context_missing 藏了一整轮（2026-10-01）。错误码两种
@@ -843,6 +894,10 @@ async def extract_articles(pid: int, window_id: int, kb_name: str = "AI"):
     # 惰性导入保持提取器可独立 CLI 运行、不背增量更新的模块级依赖）。
     # 返回是否恢复健康。
     wedge_restarts = 0
+    # 轻量复活（换 session 等，秒级、原位续走）单库预算：与上面的重启预算
+    # 双轨独立记账——梯级全败的同一 wedge 事件计 1 次轻量 + 落到重启路径
+    # 再计 1 次重启（评审 I3）；轻量便宜可宽（20），重启昂贵保持收紧（5）
+    light_revives = 0
     # 自愈续走宽限（页）：重启导航后列表回到顶部，重走「本轮已处理」页时三计数
     # 全零会触发「本页无进展」停止，重走「DB 已知」页会推进两连全已知停止与
     # 零新增保险丝——任一生效都会在弃卡补试到达前截停续走。宽限期内抑制这三
@@ -850,8 +905,87 @@ async def extract_articles(pid: int, window_id: int, kb_name: str = "AI"):
     # 已走页数+1（够下降回弃卡位置），滚动真卡死时的空转也有界。
     heal_resume_grace = 0
 
+    def _light_revive(pid: int, window_id: int) -> Optional[dict]:
+        """轻量复活梯级：按 _LIGHT_REVIVE_RUNGS 顺序尝试 rung，任一通过健康
+        校验即返回 {"pid","window_id","rung","elapsed"}（elapsed 为该次复活
+        耗时秒数，日志与验收观测都消费它，评审 I2）；全败返回 None。
+
+        前置复核：先用有界直读复核当前句柄确为已知脱落形态（空树/仅菜单栏）
+        ——R0 类 rung 的机理是驱动端缓存重建，只对「读得到但内容死」的形态
+        有意义；读不到（更深死亡/句柄已换/瞬时自愈）时轻量无从发力，直接
+        返回 None 回落重启，不在注定失败的 rung 上浪费 session 轮换与重枚举
+        成本。复核与下方校验同走有界直读（timeout 透传，wedge_lab._state
+        同款纪律），也让「死→活」对照落在同一读法上。
+
+        每 rung 的成功校验（缺一不可）：新读 state 健康（element_count>100
+        且非仅菜单栏）+ KB 漂移守卫（_kb_visible_in_any_window，防复活到
+        别的窗口/库）+ parse_articles_from_tree 非空。脱落态单次读挂满
+        默认 30s 是常态，梯级的「秒级」承诺必须含校验成本，失败/超时均视为
+        该 rung 无效。rung 动作异常（如 0.8 旧驱动回滚态 start_session 失败）
+        捕获后跳过该 rung——兜底仍是 _heal_wedge 的重启路径，回滚安全性
+        不劣于现状（Task 2 Step 6）。
+        """
+        pre = run_cua_call("get_window_state", {
+            "pid": pid, "window_id": window_id, "include_screenshot": False,
+        }, timeout=10)
+        if pre is not None:
+            # 读即注册：与 get_window_state 同纪律，维持「最后一次读窗」不变量
+            remember_window_elements(pid, window_id, pre)
+        if pre is None or not (
+                pre.get("element_count", 0) == 0
+                or ax_tree_menu_bar_only(pre.get("tree_markdown", ""))):
+            return None
+        for rung in _LIGHT_REVIVE_RUNGS:
+            label = getattr(rung, "rung_label", None) or rung.__name__
+            t0 = time.monotonic()
+            try:
+                new_handles = rung(pid, window_id, kb_name)
+                if not new_handles:
+                    continue
+                new_pid, new_window_id = new_handles
+                st = run_cua_call("get_window_state", {
+                    "pid": new_pid, "window_id": new_window_id,
+                    "include_screenshot": False,
+                }, timeout=10)
+                if st is not None:
+                    # 读即注册：与 get_window_state 同纪律，校验快照即注册表
+                    # 内容（后续页首读会再次换代，此处维持不变量）
+                    remember_window_elements(new_pid, new_window_id, st)
+                if (st is None
+                        or st.get("element_count", 0) <= 100
+                        or ax_tree_menu_bar_only(st.get("tree_markdown", ""))):
+                    continue
+                if _kb_visible_in_any_window(kb_name) is False:
+                    print(f"  ⚠️  轻量复活 [{label}] 后窗口不在 '{kb_name}'，判失败")
+                    continue
+                if not parse_articles_from_tree(st, kb_name):
+                    continue
+            except Exception as e:
+                print(f"  ⚠️  轻量复活 [{label}] 异常，跳过该 rung: {e}")
+                continue
+            return {"pid": new_pid, "window_id": new_window_id,
+                    "rung": label, "elapsed": time.monotonic() - t0}
+        return None
+
     def _heal_wedge() -> bool:
-        nonlocal wedge_restarts, heal_resume_grace
+        nonlocal wedge_restarts, light_revives, heal_resume_grace, pid, window_id
+        # ① 轻量梯级：原位复活，保留滚动位置，不动 app 进程
+        if light_revives < MAX_LIGHT_REVIVES_PER_KB:
+            light_revives += 1
+            revived = _light_revive(pid, window_id)   # 内部按实验胜出顺序跑 rung
+            if revived:
+                pid, window_id = revived["pid"], revived["window_id"]
+                print(f"  🩹 轻量复活 [{revived['rung']}] {revived['elapsed']:.1f}s"
+                      f"（{light_revives}/{MAX_LIGHT_REVIVES_PER_KB}，原位续走）")
+                # 同设窄宽限（与下方重启路径同款 page+1 语义）：重解析页的卡
+                # 多为本轮已处理——processed_titles 静默跳过、db_titles 是走库
+                # 前快照，grace==0 时零页计数触发「本页无进展」假停，且假停
+                # 不抬 kb_failed、静默绕过 17:10 补扫（评审 C1）；成本仅几页
+                # 推迟停止，走回新增立即解除
+                heal_resume_grace = page + 1
+                return True
+            print("  ⚠️  轻量复活梯级全部无效，回落重启自愈")
+        # ② 原有重启路径（原样保留，含 grace 设定）
         if wedge_restarts >= MAX_WEDGE_RESTARTS_PER_KB:
             return False
         wedge_restarts += 1
@@ -877,6 +1011,21 @@ async def extract_articles(pid: int, window_id: int, kb_name: str = "AI"):
             print(f"  ⚠️  自愈异常: {e}")
             return False
 
+    def _heal_and_refresh() -> bool:
+        """自愈/轻量复活成功后的统一续走前置：刷新窗口句柄供重解析当前页。
+
+        轻量复活 pid/window_id 可能变也可能不变、重启必变——get_ima_main_window
+        刷新逻辑对两者通用（Task 2 Step 4）。返回 True=句柄已刷新，调用方
+        continue 重解析当前页；False=找不到 IMA 窗口，调用方应中止本库。
+        """
+        nonlocal pid, window_id
+        nw = get_ima_main_window()
+        if not nw:
+            print("  ❌ 自愈后未找到 IMA 窗口，中止本库提取")
+            return False
+        pid, window_id = nw["pid"], nw["window_id"]
+        return True
+
     for page in range(1, MAX_PAGES + 1):
         print(f"\n{'─' * 50}")
         print(f"第 {page} 页")
@@ -900,12 +1049,10 @@ async def extract_articles(pid: int, window_id: int, kb_name: str = "AI"):
             # 旧版此处静默 break 截断走库并误报「不在当前 Space」。激活重读（上方）
             # 仍 0 即走 _heal_wedge，与菜单栏形态共用单库预算。
             if _heal_wedge():
-                # 重启后 pid/window_id 全变，刷新句柄并重解析当前页
-                nw = get_ima_main_window()
-                if not nw:
-                    print("  ❌ 自愈后未找到 IMA 窗口，中止本库提取")
+                # 自愈后 pid/window_id 可能全变（重启必变、轻量或变），刷新句柄
+                # 并重解析当前页
+                if not _heal_and_refresh():
                     break
-                pid, window_id = nw["pid"], nw["window_id"]
                 continue
             print("  ❌ IMA AX 树为空（0 元素，原位脱落）且自愈无效，中止本库提取"
                   "（已提取文章照常进入保存阶段）")
@@ -921,12 +1068,10 @@ async def extract_articles(pid: int, window_id: int, kb_name: str = "AI"):
             state = get_window_state(pid, window_id)
             if not state or ax_tree_menu_bar_only(state.get("tree_markdown", "")):
                 if _heal_wedge():
-                    # 重启后 pid/window_id 全变，刷新句柄并重解析当前页
-                    nw = get_ima_main_window()
-                    if not nw:
-                        print("  ❌ 自愈后未找到 IMA 窗口，中止本库提取")
+                    # 自愈后 pid/window_id 可能全变（重启必变、轻量或变），刷新
+                    # 句柄并重解析当前页
+                    if not _heal_and_refresh():
                         break
-                    pid, window_id = nw["pid"], nw["window_id"]
                     continue
                 print("  ❌ IMA AX 树已脱落且自愈无效，中止本库提取"
                       "（已提取文章照常进入保存阶段；根治见 ima NSAppSleepDisabled）")
@@ -1158,13 +1303,12 @@ async def extract_articles(pid: int, window_id: int, kb_name: str = "AI"):
             break
 
         if healed_mid_page:
-            # 自愈后窗口句柄全变：刷新 pid/window_id，重新解析当前页（不滚动），
-            # 已完成卡片由 processed_titles 去重跳过，弃卡与未处理卡自动补试
-            nw = get_ima_main_window()
-            if not nw:
-                print("  ❌ 自愈后未找到 IMA 窗口，中止本库提取")
+            # 自愈后窗口句柄可能全变（重启必变、轻量或变）：刷新 pid/window_id，
+            # 重新解析当前页（不滚动）——重解析对轻量复活是保守安全选择（滚动
+            # 位置虽保留但重解析零成本）；已完成卡片由 processed_titles 去重
+            # 跳过，弃卡与未处理卡自动补试
+            if not _heal_and_refresh():
                 break
-            pid, window_id = nw["pid"], nw["window_id"]
             print("  ↩️  自愈完成，重新解析当前页续走...")
             continue
 
@@ -1204,7 +1348,11 @@ async def extract_articles(pid: int, window_id: int, kb_name: str = "AI"):
         print("  滚动加载更多...")
         burst_failures = 0
         for _ in range(10):
-            if not scroll_down(pid, window_id, 3):
+            # scroll_down 契约恒返回 bool（True=滚动成功/False=失败）；非 bool
+            # （None）视为「是否滚动未知」不计失败——burst 计数与下方脱落探测
+            # 都是翻页死亡信号，只认明确失败，防把未定义返回误报成 AX 脱落
+            # 而触发自愈
+            if scroll_down(pid, window_id, 3) is False:
                 burst_failures += 1
             time.sleep(0.1)
         if burst_failures:
@@ -1213,6 +1361,20 @@ async def extract_articles(pid: int, window_id: int, kb_name: str = "AI"):
             # 被零新增保险丝判「列表已走完」，汇总 0/0/0 无任何翻页已死痕迹
             print(f"  ⚠️  本页滚动 {burst_failures}/10 次失败"
                   f"{'（翻页已死，重解析同页将触发无进展停止）' if burst_failures == 10 else ''}")
+        if burst_failures >= 5:
+            # 滚动连败多为 AX 已死的下游症状：立即探测主窗形态，wedge 则直接进
+            # 自愈，避免走完「重解析同页 → 无进展停止」的弯路把死树误判成
+            # 「列表已走完」。直读循环现句柄（与页首同读法、scroll_down 同款
+            # 传参）——get_ima_main_window 会对每个候选窗各做一次默认 30s 超时
+            # 的 state 读，脱落态单次可挂满 30s，「提前探测」反而最贵（评审 I4）
+            st = get_window_state(pid, window_id)
+            if st and (st.get("element_count", 0) == 0
+                       or ax_tree_menu_bar_only(st.get("tree_markdown", ""))):
+                print("  🩹 滚动连败探测到 AX 脱落，提前进入自愈")
+                if _heal_wedge():
+                    if not _heal_and_refresh():
+                        break
+                    continue
         await asyncio.sleep(WAIT_SCROLL)
 
         # 自愈宽限消耗与解除：走完一页减一；走回新增内容立即解除

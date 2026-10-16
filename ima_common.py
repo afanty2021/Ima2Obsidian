@@ -128,6 +128,19 @@ def cua_call(tool, params, timeout: int = 30) -> str:
         return run_cua(["call", tool, json.dumps(merged)], timeout=timeout)
 
 
+def rotate_cua_session(new_label: str) -> None:
+    """主动轮换 cua session 标签并清元素缓存（wedge 轻量复活 R0 用）。
+
+    与 cua_call 的被动复活（同标签）不同：这里是主动换标签——驱动端按
+    session 缓存窗口/元素快照（fab34eb 语义），换标签强制下一读全量重建。
+    旧标签由驱动端空闲回收自然消亡。缓存必须清：旧 session 的 token 已全废。
+    """
+    global CUA_SESSION
+    run_cua(["call", "start_session", json.dumps({"session": new_label})])
+    CUA_SESSION = new_label
+    _ELEMENT_TOKENS.clear()
+
+
 def remember_window_elements(pid, window_id, state):
     """登记该窗口最近一次快照的 element_index → element_token 映射。
 

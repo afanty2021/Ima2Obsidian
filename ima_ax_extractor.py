@@ -32,6 +32,7 @@ from ima_common import (
     get_ima_main_window, find_cliclick, is_ima_app_name,
     detect_deleted_reason, mark_dead_title, load_dead_titles,
     cua_call, cua_click, cua_element_action, cua_bring_to_front,
+    ima_is_frontmost,
     remember_window_elements, element_token_for, driver_error_code,
     rotate_cua_session,
 )
@@ -666,6 +667,12 @@ def cmd_w_close(article_url: Optional[str] = None, max_retries: int = 2) -> bool
     文章（不激活 IMA），Cmd+W 常因焦点不在 IMA 而失效，导致标签页堆积。故先尝试
     后台 keystroke，校验失败再激活 IMA 重试。
 
+    发键前置闸（2026-10-18 修复）：cliclick 是会话级全局键，activate 是
+    fire-and-forget——IMA 重启/退出窗口期焦点在访达时盲发会把 Esc+Cmd+W
+    打进访达（当日实证 12 次）。故每次发键前用 ima_is_frontmost() 验证，
+    不过则再激活复查一次，仍不过跳过发键（残留标签由 close_all_article_tabs
+    / 下轮运行兜底清理）。
+
     校验判据：传入 article_url 时，关闭后 extract_url_ax() 不再返回该 URL 即视为
     已关闭（实测 IMA 关闭文章标签后 AXDocument 立即变 None）。未传时用"仍有任意
     文章标签"判据（extract_url_ax() 非 None），保证 URL 提取失败时也校验+激活
@@ -706,17 +713,28 @@ def cmd_w_close(article_url: Optional[str] = None, max_retries: int = 2) -> bool
             return extract_url_ax() == article_url   # 已知 URL：精确比对
         return extract_url_ax() is not None           # 未知 URL：仍有任意文章标签 → 未关
 
-    # 第 1 次：激活 IMA + cliclick（cliclick 是全局按键，须 IMA 在前台）
-    activate_ima()
-    send_cmd_w()
+    def guarded_send_cmd_w() -> bool:
+        """激活 + 验证 IMA 前台后才发全局键；验证不过跳过发键，返回是否已发。"""
+        activate_ima()
+        if not ima_is_frontmost():
+            activate_ima()
+            if not ima_is_frontmost():
+                print("    ⚠️  IMA 未获前台焦点，跳过 Cmd+W（标签留给兜底清理）")
+                return False
+        send_cmd_w()
+        return True
+
+    # 第 1 次：激活 IMA + 验证前台 + cliclick（cliclick 是全局按键，须 IMA 在前台）
+    if not guarded_send_cmd_w():
+        return False
     if not still_open():
         return True
 
     # 重试：激活 IMA 确保焦点落在 IMA，再发 Cmd+W
     for attempt in range(1, max_retries + 1):
         print(f"    ⚠️  标签页未关闭，激活 IMA 重试 ({attempt}/{max_retries})...")
-        activate_ima()
-        send_cmd_w()
+        if not guarded_send_cmd_w():
+            return False
         if not still_open():
             print(f"    ✓ 标签页已关闭（重试 {attempt}）")
             return True

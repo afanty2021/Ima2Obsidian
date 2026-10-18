@@ -7,6 +7,7 @@ IMA 公共模块 — 共享函数和工具
 
 import json
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -255,6 +256,43 @@ def cua_bring_to_front(pid, window_id, timeout: int = 15) -> bool:
         # 无人值守失败时留下驱动侧原因（stale/ambiguous/超时），方便次晨看日志定位
         reason = str(getattr(e, "stdout", None) or e)[:200]
         print(f"  ⚠️ bring_to_front 失败: {reason}")
+        return False
+
+
+IMA_BUNDLE_ID = "com.tencent.imamac"  # osascript -e 'id of application "ima.copilot"'
+
+
+def ima_is_frontmost() -> bool:
+    """ima.copilot 是否系统前台应用（launchd 安全通道）。
+
+    cliclick 全局键（Cmd+W）只有 IMA 真前台才安全，而 activate 是
+    fire-and-forget，IMA 重启/退出窗口期焦点回落访达时 activate 常不生效
+    （2026-10-18 定时运行实证：12 次 Esc+Cmd+W 打进访达）。osascript
+    System Events 查 frontmost 在 launchd 下被 TCC 拦（-25211，与读
+    AXDocument 同理），故走两条免授权通道：lsappinfo（LaunchServices）
+    优先，cua-driver list_apps 的 active 标志兜底。两条都失败按 False
+    ——调用方验证不过即不发全局键，宁可少关一个标签也不打错 app。
+    """
+    # 通道1：lsappinfo —— 免辅助功能授权、不依赖 cua-driver 守护进程
+    try:
+        asn = subprocess.run(["lsappinfo", "front"], capture_output=True,
+                             text=True, timeout=5).stdout.strip()
+        if asn:
+            info = subprocess.run(
+                ["lsappinfo", "info", "-only", "bundleID", asn],
+                capture_output=True, text=True, timeout=5,
+            ).stdout
+            m = re.search(r'bundleID="([^"]+)"', info)
+            if m:
+                return m.group(1) == IMA_BUNDLE_ID
+    except (OSError, subprocess.SubprocessError):
+        pass
+    # 通道2：cua-driver list_apps 的 active 标志（守护进程在提取流程常驻）
+    try:
+        apps = json.loads(cua_call("list_apps", {})).get("apps", [])
+        return any(a.get("active") for a in apps
+                   if a.get("bundle_id") == IMA_BUNDLE_ID)
+    except Exception:
         return False
 
 

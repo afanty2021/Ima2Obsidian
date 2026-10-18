@@ -159,14 +159,32 @@ def test_phantom_retry_saves_real_article_and_skips_counter(temp_db, monkeypatch
 
 
 def test_close_all_article_tabs_closes_until_none(monkeypatch):
-    """逐个关闭探测到的文章标签页，探测不到即停；cmd_w_close 调用数与标签页数一致"""
+    """逐个关闭探测到的文章标签页，探测不到即停；确认关闭数与标签页数一致"""
     urls = iter(["https://mp.weixin.qq.com/s/t1", "https://mp.weixin.qq.com/s/t2", None])
     closed_calls = []
     monkeypatch.setattr(ima_ax_extractor, "extract_url_ax", lambda *_a: next(urls))
-    monkeypatch.setattr(ima_ax_extractor, "cmd_w_close", lambda **_kw: closed_calls.append(1))
+    monkeypatch.setattr(
+        ima_ax_extractor, "cmd_w_close",
+        lambda **_kw: closed_calls.append(1) or True,
+    )
 
     assert ima_ax_extractor.close_all_article_tabs() == 2
     assert len(closed_calls) == 2
+
+
+def test_close_all_article_tabs_gate_decline_not_counted(monkeypatch):
+    """frontmost 闸拒绝发键（cmd_w_close False）不计入关闭数——2026-10-21
+    评审 Minor #3：旧实现无条件 closed += 1，把「没关」虚报成「关了」。"""
+    # 探测永远有标签、关闭永远被闸拒绝：max_tabs 封顶退出，计数须为 0
+    monkeypatch.setattr(ima_ax_extractor, "extract_url_ax", lambda *_a: "https://mp.weixin.qq.com/s/stuck")
+    attempts = []
+    monkeypatch.setattr(
+        ima_ax_extractor, "cmd_w_close",
+        lambda **_kw: attempts.append(1) and False,
+    )
+
+    assert ima_ax_extractor.close_all_article_tabs() == 0
+    assert len(attempts) == 5   # max_tabs 次机会都给了，而非首次拒绝即弃
 
 
 def test_close_all_article_tabs_noop_when_no_tab(monkeypatch):

@@ -571,8 +571,10 @@ def close_all_article_tabs(max_tabs: int = 5) -> int:
     for _ in range(max_tabs):
         if extract_url_ax() is None:
             break
-        cmd_w_close()
-        closed += 1
+        # cmd_w_close 返回 False = frontmost 闸拒绝发键（标签未关），不得计入
+        # 关闭数；循环经 extract_url_ax 重探测会再给它机会，max_tabs 封顶
+        if cmd_w_close():
+            closed += 1
     return closed
 
 
@@ -942,23 +944,39 @@ async def extract_articles(pid: int, window_id: int, kb_name: str = "AI"):
         该 rung 无效。rung 动作异常（如 0.8 旧驱动回滚态 start_session 失败）
         捕获后跳过该 rung——兜底仍是 _heal_wedge 的重启路径，回滚安全性
         不劣于现状（Task 2 Step 6）。
+
+        可观测（评审 I1，2026-10-21）：前置复核 bail 的两种形态（读不到 /
+        树非脱落）与各 rung 失败在哪道校验均落日志，全败打分 rung 明细 +
+        总耗时——rung 定稿实验（wedge_lab）与生产日志判读的数据基础：
+        10/18 的 10 次全败均与探测行同秒完成，无此日志无法区分「R0 真试过
+        但复活后仍死」与「前置复核就 bail、R0 一次都没跑」。
         """
+        t_total = time.monotonic()
         pre = run_cua_call("get_window_state", {
             "pid": pid, "window_id": window_id, "include_screenshot": False,
         }, timeout=10)
         if pre is not None:
             # 读即注册：与 get_window_state 同纪律，维持「最后一次读窗」不变量
             remember_window_elements(pid, window_id, pre)
-        if pre is None or not (
-                pre.get("element_count", 0) == 0
-                or ax_tree_menu_bar_only(pre.get("tree_markdown", ""))):
+        if pre is None:
+            print("  ℹ️  轻量复活前置复核读不到窗口（句柄已换/驱动超时），"
+                  "梯级未跑，回落重启")
             return None
+        if not (pre.get("element_count", 0) == 0
+                or ax_tree_menu_bar_only(pre.get("tree_markdown", ""))):
+            print(f"  ℹ️  轻量复活前置复核树非脱落形态"
+                  f"（element_count={pre.get('element_count', 0)}），"
+                  f"梯级未跑，回落重启")
+            return None
+        rung_outcomes = []   # (label, 失败阶段, 该 rung 耗时)——全败汇总用
         for rung in _LIGHT_REVIVE_RUNGS:
             label = getattr(rung, "rung_label", None) or rung.__name__
             t0 = time.monotonic()
             try:
                 new_handles = rung(pid, window_id, kb_name)
                 if not new_handles:
+                    rung_outcomes.append((label, "无新句柄",
+                                          time.monotonic() - t0))
                     continue
                 new_pid, new_window_id = new_handles
                 st = run_cua_call("get_window_state", {
@@ -972,17 +990,31 @@ async def extract_articles(pid: int, window_id: int, kb_name: str = "AI"):
                 if (st is None
                         or st.get("element_count", 0) <= 100
                         or ax_tree_menu_bar_only(st.get("tree_markdown", ""))):
+                    count = "读不到" if st is None else st.get("element_count", 0)
+                    rung_outcomes.append(
+                        (label, f"复活后树仍不健康(count={count})",
+                         time.monotonic() - t0))
                     continue
                 if _kb_visible_in_any_window(kb_name) is False:
                     print(f"  ⚠️  轻量复活 [{label}] 后窗口不在 '{kb_name}'，判失败")
+                    rung_outcomes.append((label, "KB 漂移",
+                                          time.monotonic() - t0))
                     continue
                 if not parse_articles_from_tree(st, kb_name):
+                    rung_outcomes.append((label, "复活后解析为空",
+                                          time.monotonic() - t0))
                     continue
             except Exception as e:
                 print(f"  ⚠️  轻量复活 [{label}] 异常，跳过该 rung: {e}")
+                rung_outcomes.append((label, f"异常:{e}",
+                                      time.monotonic() - t0))
                 continue
             return {"pid": new_pid, "window_id": new_window_id,
                     "rung": label, "elapsed": time.monotonic() - t0}
+        detail = "；".join(
+            f"[{l}]{why} {t:.1f}s" for l, why, t in rung_outcomes)
+        print(f"  ⚠️  轻量复活梯级全败（总耗时 {time.monotonic() - t_total:.1f}s）："
+              f"{detail or '无 rung 配置'}")
         return None
 
     def _heal_wedge() -> bool:

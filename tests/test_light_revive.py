@@ -443,3 +443,115 @@ def test_light_revive_log_contains_rung_and_elapsed(temp_db, monkeypatch, capsys
     assert float(m.group(1)) >= 0.0
     assert calls["rotate"] == 1            # 真实 R0 梯级被执行
     assert calls["restart"] == 0
+
+
+def test_light_revive_precheck_bail_read_fail_logged(temp_db, monkeypatch, capsys):
+    """评审 I1：前置复核读不到窗口（run_cua_call None）→ bail 须落日志且
+    梯级一次都不跑——生产判读要能区分「R0 没跑」与「R0 跑了仍死」。"""
+    from ima_common import init_database
+
+    init_database()
+    pages = [[{"element_index": 1, "title": "复核读不到bail后续走的新文章标题足够长"}]]
+    # wedge#1 前置复核读 None → bail 回落重启；wedge#2 轻量胜出；页3 健康
+    states = [dict(WEDGED_STATE), dict(WEDGED_STATE),
+              dict(WEDGED_STATE), dict(WEDGED_STATE),
+              dict(HEALTHY_STATE)]
+    light_reads = [None,                         # wedge#1 前置复核（读不到）
+                   dict(WEDGED_STATE),            # wedge#2 前置复核（脱落，过）
+                   dict(HEALTHY_STATE)]           # wedge#2 成功校验
+    urls = iter(["https://mp.weixin.qq.com/s/precheck-readfail-save"])
+
+    calls, _, _ = _patch_light_walk(
+        monkeypatch, max_pages=3, states=states, light_reads=light_reads,
+        pages=pages, urls=urls)
+
+    def fake_run_cua_call(tool, params, timeout=30):
+        st = light_reads.pop(0)
+        if st is None:
+            return None
+        st = dict(st)
+        st["_light_probe"] = True
+        return st
+
+    monkeypatch.setattr(ima_ax_extractor, "run_cua_call", fake_run_cua_call)
+
+    asyncio.run(ima_ax_extractor.extract_articles(1, 1, "AI"))
+
+    out = capsys.readouterr().out
+    assert "轻量复活前置复核读不到窗口" in out
+    assert "梯级未跑" in out
+    # wedge#1 未跑 R0（无 rotate），wedge#2 胜出恰好 1 次
+    assert calls["rotate"] == 1
+    assert calls["restart"] == 1
+
+
+def test_light_revive_precheck_bail_healthy_tree_logged(temp_db, monkeypatch, capsys):
+    """评审 I1：前置复核树非脱落形态 → bail 须落日志带 element_count。"""
+    from ima_common import init_database
+
+    init_database()
+    pages = [[{"element_index": 1, "title": "复核健康bail后续走的新文章标题足够长"}]]
+    states = [dict(WEDGED_STATE), dict(WEDGED_STATE),
+              dict(WEDGED_STATE), dict(WEDGED_STATE),
+              dict(HEALTHY_STATE)]
+    light_reads = [dict(HEALTHY_STATE),       # wedge#1 前置复核（健康 → bail）
+                   dict(WEDGED_STATE),        # wedge#2 前置复核（脱落，过）
+                   dict(HEALTHY_STATE)]       # wedge#2 成功校验
+    urls = iter(["https://mp.weixin.qq.com/s/precheck-healthy-save"])
+
+    calls, _, _ = _patch_light_walk(
+        monkeypatch, max_pages=3, states=states, light_reads=light_reads,
+        pages=pages, urls=urls)
+
+    asyncio.run(ima_ax_extractor.extract_articles(1, 1, "AI"))
+
+    out = capsys.readouterr().out
+    assert "轻量复活前置复核树非脱落形态（element_count=500）" in out
+    assert calls["rotate"] == 1              # wedge#1 未跑 R0，wedge#2 胜出
+    assert calls["restart"] == 1
+
+
+def test_light_revive_all_fail_summary_per_rung_stage(temp_db, monkeypatch, capsys):
+    """评审 I1：梯级全败须打分 rung 失败阶段 + 总耗时——不同 rung 死在
+    不同校验（无新句柄 / 复活后树仍不健康）都能从日志分辨。"""
+    from ima_common import init_database
+
+    init_database()
+    pages = [[{"element_index": 1, "title": "全败明细日志后续走的新文章标题足够长"}]]
+    # wedge#1 全败回落重启；wedge#2 轻量胜出；页3 健康
+    states = [dict(WEDGED_STATE), dict(WEDGED_STATE),
+              dict(WEDGED_STATE), dict(WEDGED_STATE),
+              dict(HEALTHY_STATE)]
+    light_reads = [dict(WEDGED_STATE),       # wedge#1 前置复核（脱落，过）
+                   dict(WEDGED_STATE),       # wedge#1 R1 校验读（仍脱落 → 判败）
+                   dict(WEDGED_STATE),       # wedge#2 前置复核
+                   dict(HEALTHY_STATE)]      # wedge#2 成功校验
+    urls = iter(["https://mp.weixin.qq.com/s/allfail-detail-save"])
+
+    calls, _, _ = _patch_light_walk(
+        monkeypatch, max_pages=3, states=states, light_reads=light_reads,
+        pages=pages, urls=urls)
+
+    def r_none(_pid, _wid, _kb):
+        return None                          # 死在「无新句柄」
+
+    r_none.rung_label = "R0"
+
+    def r_unhealthy(_pid, _wid, _kb):
+        return NEW_HANDLE["pid"], NEW_HANDLE["window_id"]   # 机械成功，校验读仍脱落
+
+    r_unhealthy.rung_label = "R1"
+    monkeypatch.setattr(ima_ax_extractor, "_LIGHT_REVIVE_RUNGS",
+                        [r_none, r_unhealthy])
+
+    asyncio.run(ima_ax_extractor.extract_articles(1, 1, "AI"))
+
+    out = capsys.readouterr().out
+    m = re.search(r"轻量复活梯级全败（总耗时 (\d+\.\d+)s）：(.*)", out)
+    assert m, f"全败须打总耗时与明细，输出尾部: {out[-400:]}"
+    detail = m.group(2)
+    # wedge#1 明细：R0 无新句柄、R1 复活后树仍不健康（两道不同校验可分辨）
+    assert "[R0]无新句柄" in detail
+    assert "[R1]复活后树仍不健康" in detail
+    assert calls["restart"] == 1             # 全败回落重启
+    assert "轻量复活梯级全部无效，回落重启自愈" in out   # 回落锚点行保留

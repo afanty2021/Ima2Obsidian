@@ -932,10 +932,11 @@ async def extract_articles(pid: int, window_id: int, kb_name: str = "AI"):
 
         前置复核：先用有界直读复核当前句柄确为已知脱落形态（空树/仅菜单栏）
         ——R0 类 rung 的机理是驱动端缓存重建，只对「读得到但内容死」的形态
-        有意义；读不到（更深死亡/句柄已换/瞬时自愈）时轻量无从发力，直接
-        返回 None 回落重启，不在注定失败的 rung 上浪费 session 轮换与重枚举
-        成本。复核与下方校验同走有界直读（timeout 透传，wedge_lab._state
-        同款纪律），也让「死→活」对照落在同一读法上。
+        有意义。读不到（更深死亡/句柄已换/驱动超时）时轻量无从发力，直接
+        返回 None 回落重启；树已瞬时自愈时按 rung 成功判据同构校验（KB
+        守卫 + 解析非空），通过即原位续走、免一次白重启（评审 M1），不过
+        仍回落重启。复核与下方校验同走有界直读（timeout 透传，wedge_lab
+        _state 同款纪律），也让「死→活」对照落在同一读法上。
 
         每 rung 的成功校验（缺一不可）：新读 state 健康（element_count>100
         且非仅菜单栏）+ KB 漂移守卫（_kb_visible_in_any_window，防复活到
@@ -964,10 +965,20 @@ async def extract_articles(pid: int, window_id: int, kb_name: str = "AI"):
             return None
         if not (pre.get("element_count", 0) == 0
                 or ax_tree_menu_bar_only(pre.get("tree_markdown", ""))):
-            print(f"  ℹ️  轻量复活前置复核树非脱落形态"
-                  f"（element_count={pre.get('element_count', 0)}），"
-                  f"梯级未跑，回落重启")
-            return None
+            # 评审 M1（2026-10-21）：树非脱落形态 = 探测后瞬时自愈——按 rung
+            # 成功判据同构校验，通过即原位续走、不再白付一次重启；不过
+            # （KB 漂移/解析为空）仍回落重启，语义与 rung 判定一致
+            t0 = time.monotonic()
+            if (_kb_visible_in_any_window(kb_name) is False
+                    or not parse_articles_from_tree(pre, kb_name)):
+                print(f"  ℹ️  轻量复活前置复核树非脱落形态"
+                      f"（element_count={pre.get('element_count', 0)}）"
+                      f"但校验未过，梯级未跑，回落重启")
+                return None
+            print(f"  ℹ️  轻量复活前置复核树已瞬时自愈"
+                  f"（element_count={pre.get('element_count', 0)}），原位续走")
+            return {"pid": pid, "window_id": window_id,
+                    "rung": "precheck", "elapsed": time.monotonic() - t0}
         rung_outcomes = []   # (label, 失败阶段, 该 rung 耗时)——全败汇总用
         for rung in _LIGHT_REVIVE_RUNGS:
             label = getattr(rung, "rung_label", None) or rung.__name__

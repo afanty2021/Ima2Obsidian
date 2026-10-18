@@ -12,7 +12,11 @@
   _ELEMENT_TOKENS 清空）；
 - 梯级按序依次尝试、中途成功即止（胜出位置列表驱动）；
 - 0.8 回滚态 rotate 抛异常 → 该 rung 跳过不炸，回落重启兜底；
-- 胜出日志含 rung 名与耗时秒数（可观测性，评审 I2）。
+- 胜出日志含 rung 名与耗时秒数（可观测性，评审 I2）；
+- 前置复核可观测（评审 I1）：读不到 bail / 瞬时自愈原位续走（评审 M1，
+  校验未过仍回落）/ 全败打分 rung 失败阶段 + 总耗时；
+- 空树形态（element_count=0）与仅菜单栏形态同为脱落判定输入（M5：
+  EMPTY_TREE_STATE 经本套件真实消费）。
 
 桩点接缝（与 Task 2 实现锁定）：
 1. 轻量路径的前置复核/成功校验读走 ima_ax_extractor.run_cua_call(tool,
@@ -485,30 +489,104 @@ def test_light_revive_precheck_bail_read_fail_logged(temp_db, monkeypatch, capsy
     assert calls["restart"] == 1
 
 
-def test_light_revive_precheck_bail_healthy_tree_logged(temp_db, monkeypatch, capsys):
-    """评审 I1：前置复核树非脱落形态 → bail 须落日志带 element_count。"""
+def test_light_revive_precheck_transient_heal_recovers_in_place(temp_db, monkeypatch, capsys):
+    """评审 M1：前置复核树已瞬时自愈 → 校验过即原位续走，不再白重启。
+
+    复核健康（element_count=500）+ KB 在位 + 解析非空 → precheck 胜出：
+    零 rung 执行、零重启、宽限照设照解除（C1 语义同享）、文章照常入库。"""
     from ima_common import init_database
 
     init_database()
-    pages = [[{"element_index": 1, "title": "复核健康bail后续走的新文章标题足够长"}]]
-    states = [dict(WEDGED_STATE), dict(WEDGED_STATE),
-              dict(WEDGED_STATE), dict(WEDGED_STATE),
-              dict(HEALTHY_STATE)]
-    light_reads = [dict(HEALTHY_STATE),       # wedge#1 前置复核（健康 → bail）
-                   dict(WEDGED_STATE),        # wedge#2 前置复核（脱落，过）
-                   dict(HEALTHY_STATE)]       # wedge#2 成功校验
-    urls = iter(["https://mp.weixin.qq.com/s/precheck-healthy-save"])
+    pages = [[{"element_index": 1, "title": "瞬时自愈原位续走的新文章标题足够长"}]]
+    # 页1 双读脱落 → wedge → precheck 复核读健康（瞬时自愈）→ 页1 重读健康走库
+    states = [dict(WEDGED_STATE), dict(WEDGED_STATE), dict(HEALTHY_STATE)]
+    light_reads = [dict(HEALTHY_STATE)]
+    urls = iter(["https://mp.weixin.qq.com/s/precheck-transient-heal-save"])
 
-    calls, _, _ = _patch_light_walk(
-        monkeypatch, max_pages=3, states=states, light_reads=light_reads,
+    calls, parsed, _ = _patch_light_walk(
+        monkeypatch, max_pages=2, states=states, light_reads=light_reads,
         pages=pages, urls=urls)
 
     asyncio.run(ima_ax_extractor.extract_articles(1, 1, "AI"))
 
     out = capsys.readouterr().out
-    assert "轻量复活前置复核树非脱落形态（element_count=500）" in out
-    assert calls["rotate"] == 1              # wedge#1 未跑 R0，wedge#2 胜出
-    assert calls["restart"] == 1
+    assert "轻量复活前置复核树已瞬时自愈（element_count=500）" in out
+    assert "轻量复活 [precheck]" in out and "原位续走" in out
+    assert calls["rotate"] == 0          # 一个 rung 都没跑
+    assert calls["restart"] == 0         # 不再白付重启
+    # C1：precheck 胜出同设窄宽限——首个新增页解除
+    assert "自愈续走已到达新增内容，解除宽限" in out
+    with sqlite3.connect(temp_db) as conn:
+        saved = {row[0] for row in conn.execute("SELECT url FROM articles")}
+    assert "https://mp.weixin.qq.com/s/precheck-transient-heal-save" in saved
+    assert len(parsed) == 1
+
+
+def test_light_revive_precheck_transient_heal_but_verify_fails(temp_db, monkeypatch, capsys):
+    """评审 M1：瞬时自愈但校验未过（KB 漂移）→ 不误走 precheck 直通，
+    落日志「校验未过」后回落重启。"""
+    from ima_common import init_database
+
+    init_database()
+    pages = [[{"element_index": 1, "title": "自愈校验未过回落重启的新文章标题足够长"}]]
+    # wedge#1 precheck 健康 + KB False → bail 回落重启；wedge#2 常规 R0 胜出
+    states = [dict(WEDGED_STATE), dict(WEDGED_STATE),
+              dict(WEDGED_STATE), dict(WEDGED_STATE),
+              dict(HEALTHY_STATE)]
+    light_reads = [dict(HEALTHY_STATE),       # wedge#1 前置复核（健康）
+                   dict(WEDGED_STATE),        # wedge#2 前置复核（脱落，过）
+                   dict(HEALTHY_STATE)]       # wedge#2 成功校验
+    urls = iter(["https://mp.weixin.qq.com/s/precheck-verify-fail-save"])
+
+    calls, _, _ = _patch_light_walk(
+        monkeypatch, max_pages=3, states=states, light_reads=light_reads,
+        pages=pages, urls=urls)
+    # KB 三态：wedge#1 precheck 校验（首次）明确 False；其余（wedge#2 R0
+    # 校验 + 走库守卫）True
+    kb_calls = {"n": 0}
+
+    def kb_check(_kb):
+        kb_calls["n"] += 1
+        return False if kb_calls["n"] == 1 else True
+
+    monkeypatch.setattr(ima_ax_extractor, "_kb_visible_in_any_window", kb_check)
+
+    asyncio.run(ima_ax_extractor.extract_articles(1, 1, "AI"))
+
+    out = capsys.readouterr().out
+    assert "轻量复活前置复核树非脱落形态（element_count=500）但校验未过" in out
+    assert "轻量复活 [precheck]" not in out   # 校验未过不得误走 precheck 直通
+    assert calls["restart"] == 1          # 校验未过照回落重启
+    assert calls["rotate"] == 1           # wedge#2 走常规 R0
+    assert "轻量复活 [R0]" in out
+
+
+def test_light_revive_precheck_empty_tree_form_proceeds_to_rungs(temp_db, monkeypatch, capsys):
+    """M5：空树形态（element_count=0，2026-10-02 实证）是脱落判定输入之一
+    ——前置复核须放行 rung（R0 胜出），不得误判「瞬时自愈」走 precheck。"""
+    from ima_common import init_database
+
+    init_database()
+    pages = [[{"element_index": 1, "title": "空树形态放行rung后续走的新文章标题足够长"}]]
+    states = [dict(WEDGED_STATE), dict(WEDGED_STATE), dict(HEALTHY_STATE)]
+    light_reads = [dict(EMPTY_TREE_STATE),   # 前置复核：空树（脱落形态，放行）
+                   dict(HEALTHY_STATE)]       # R0 成功校验
+    urls = iter(["https://mp.weixin.qq.com/s/empty-tree-precheck-save"])
+
+    calls, _, _ = _patch_light_walk(
+        monkeypatch, max_pages=2, states=states, light_reads=light_reads,
+        pages=pages, urls=urls)
+
+    asyncio.run(ima_ax_extractor.extract_articles(1, 1, "AI"))
+
+    out = capsys.readouterr().out
+    assert "轻量复活 [R0]" in out and "原位续走" in out
+    assert "瞬时自愈" not in out            # 不得误走 precheck 直通
+    assert calls["rotate"] == 1
+    assert calls["restart"] == 0
+    with sqlite3.connect(temp_db) as conn:
+        saved = {row[0] for row in conn.execute("SELECT url FROM articles")}
+    assert "https://mp.weixin.qq.com/s/empty-tree-precheck-save" in saved
 
 
 def test_light_revive_all_fail_summary_per_rung_stage(temp_db, monkeypatch, capsys):

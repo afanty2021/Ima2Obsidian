@@ -287,9 +287,11 @@ def ima_is_frontmost() -> bool:
                 return m.group(1) == IMA_BUNDLE_ID
     except (OSError, subprocess.SubprocessError):
         pass
-    # 通道2：cua-driver list_apps 的 active 标志（守护进程在提取流程常驻）
+    # 通道2：cua-driver list_apps 的 active 标志（守护进程在提取流程常驻）。
+    # 超时收 5s（评审 M2）：本查询是全局发键的前置闸，脱落/重启窗口期守护
+    # 进程最忙，默认 30s 会把关闭循环拖死——与 lsappinfo 通道同宽即可
     try:
-        apps = json.loads(cua_call("list_apps", {})).get("apps", [])
+        apps = json.loads(cua_call("list_apps", {}, timeout=5)).get("apps", [])
         return any(a.get("active") for a in apps
                    if a.get("bundle_id") == IMA_BUNDLE_ID)
     except Exception:

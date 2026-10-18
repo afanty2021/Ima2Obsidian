@@ -469,6 +469,10 @@ def _adopt_session(label, pid, wid):
     log("  [diff:R0-cache] 旧 session '{}' 复测 → {}（仍死=缓存假说成立；同时活=系统级恢复）".format(
         old, describe(st_old, err_old)))
     ima_common.CUA_SESSION = label
+    # 换 session 后旧 token 全废（生产 rotate_cua_session 同语义）：整表清空，
+    # 仅本窗口由下方新 session 重读重建——其他窗口的残留 token 不得跨
+    # session 存活（评审 M4）
+    ima_common._ELEMENT_TOKENS.clear()
     log("  R0 成功：后续所有读写切换到新 session '{}'（生产 R0 同此语义）".format(label))
     # 上面旧 session 的读会覆盖 (pid,wid) 的 token 注册表；用新 session 重读一次
     # 恢复注册，保证后续点击的 token 与当前 session 快照一致

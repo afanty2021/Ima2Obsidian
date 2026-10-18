@@ -47,11 +47,17 @@ class TestImaIsFrontmost:
         def broken_run(cmd, **_kw):
             raise OSError("lsappinfo missing")
         monkeypatch.setattr(ima_common.subprocess, "run", broken_run)
-        monkeypatch.setattr(
-            ima_common, "cua_call",
-            lambda *a, **k: '{"apps": [{"bundle_id": "com.tencent.imamac", "active": true}]}',
-        )
+        captured = {}
+
+        def fake_cua(tool, params, timeout=30):
+            captured["timeout"] = timeout
+            return '{"apps": [{"bundle_id": "com.tencent.imamac", "active": true}]}'
+
+        monkeypatch.setattr(ima_common, "cua_call", fake_cua)
         assert ima_is_frontmost() is True
+        # 评审 M2：兜底通道超时收 5s——本查询是发键前置闸，默认 30s 会把
+        # 关闭循环在守护进程最忙的脱落窗口期拖死
+        assert captured["timeout"] == 5
 
     def test_both_channels_disagree_negatively(self, monkeypatch):
         def broken_run(cmd, **_kw):

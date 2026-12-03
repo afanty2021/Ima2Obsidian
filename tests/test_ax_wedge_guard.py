@@ -22,22 +22,14 @@ import pytest
 import ima_common
 import ima_ax_extractor
 from ima_ax_extractor import ax_tree_menu_bar_only
+from tests.ax_fixtures import (
+    EMPTY_TREE_STATE,
+    WEDGED_MD,
+    WEDGED_STATE,
+    make_healthy_md,
+)
 
-# 仅菜单栏形态：有 AXMenuBar/AXMenuItem、无 AXStaticText，element_count 仍 >100
-WEDGED_MD = (
-    "- [0] AXMenuBar\n"
-    "  - [1] AXMenuBarItem \"Apple\"\n"
-    "    - [2] AXMenuItem \"关于本机\"\n"
-)
-WEDGED_STATE = {"element_count": 262, "tree_markdown": WEDGED_MD}
-# 空树形态（2026-10-02 实证）：主窗原位 AX 持续死亡——CGWindow 层 bounds/标题
-# 正常、AX 树 0 元素、30+ 分钟不自愈。与菜单栏形态（element_count 仍 >100）区分。
-EMPTY_TREE_STATE = {"element_count": 0, "tree_markdown": ""}
-HEALTHY_MD = (
-    "- [0] AXWindow \"英语教与学\"\n"
-    "- [12] AXStaticText = \"个人知识库\"\n"
-    "- [14] AXStaticText = \"英语教与学\"\n"
-)
+HEALTHY_MD = make_healthy_md("英语教与学")
 HEALTHY_STATE = {"element_count": 500, "tree_markdown": HEALTHY_MD}
 
 

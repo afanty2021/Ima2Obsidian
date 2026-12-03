@@ -568,13 +568,20 @@ def close_all_article_tabs(max_tabs: int = 5) -> int:
     幻影重试前与走库开始时调用本函数，保证「点击后唯一打开的标签页」无歧义。
     """
     closed = 0
+    consecutive_declines = 0
     for _ in range(max_tabs):
         if extract_url_ax() is None:
             break
         # cmd_w_close 返回 False = frontmost 闸拒绝发键（标签未关），不得计入
-        # 关闭数；循环经 extract_url_ax 重探测会再给它机会，max_tabs 封顶
+        # 关闭数；单次焦点抖动给一次重探测机会，连续 2 次闸拒说明 IMA 已失焦
+        # 无法抢回（如退出窗口期），提前退出避免 5 轮 ~3 分钟有界空转（评审 M3）
         if cmd_w_close():
             closed += 1
+            consecutive_declines = 0
+        else:
+            consecutive_declines += 1
+            if consecutive_declines >= 2:
+                break
     return closed
 
 
@@ -965,11 +972,14 @@ async def extract_articles(pid: int, window_id: int, kb_name: str = "AI"):
             return None
         if not (pre.get("element_count", 0) == 0
                 or ax_tree_menu_bar_only(pre.get("tree_markdown", ""))):
-            # 评审 M1（2026-10-21）：树非脱落形态 = 探测后瞬时自愈——按 rung
-            # 成功判据同构校验，通过即原位续走、不再白付一次重启；不过
-            # （KB 漂移/解析为空）仍回落重启，语义与 rung 判定一致
+            # 评审 M1（2026-10-21）+ I-1：树非脱落形态 = 探测后瞬时自愈——按 rung
+            # 成功判据完全同构校验（含 element_count > 100 阈值 + KB 守卫 +
+            # parse 非空），通过即原位续走、不再白付一次重启；1..99 半死树等
+            # 校验未过场景仍回落重启，避免续走后落入无「中止本库提取」锚点的
+            # 低元素静默 break
             t0 = time.monotonic()
-            if (_kb_visible_in_any_window(kb_name) is False
+            if (pre.get("element_count", 0) <= 100
+                    or _kb_visible_in_any_window(kb_name) is False
                     or not parse_articles_from_tree(pre, kb_name)):
                 print(f"  ℹ️  轻量复活前置复核树非脱落形态"
                       f"（element_count={pre.get('element_count', 0)}）"
@@ -1425,10 +1435,15 @@ async def extract_articles(pid: int, window_id: int, kb_name: str = "AI"):
         if burst_failures >= 5:
             # 滚动连败多为 AX 已死的下游症状：立即探测主窗形态，wedge 则直接进
             # 自愈，避免走完「重解析同页 → 无进展停止」的弯路把死树误判成
-            # 「列表已走完」。直读循环现句柄（与页首同读法、scroll_down 同款
-            # 传参）——get_ima_main_window 会对每个候选窗各做一次默认 30s 超时
-            # 的 state 读，脱落态单次可挂满 30s，「提前探测」反而最贵（评审 I4）
-            st = get_window_state(pid, window_id)
+            # 「列表已走完」。直读循环现句柄且与 _light_revive 同纪律收短超时
+            # timeout=10（评审 I4/M2）——既不走 get_ima_main_window 枚举，也防
+            # 读挂死型 wedge 烧满默认 30s 超时
+            st = run_cua_call("get_window_state", {
+                "pid": pid, "window_id": window_id,
+                "include_screenshot": False,
+            }, timeout=10)
+            if st is not None:
+                remember_window_elements(pid, window_id, st)
             if st and (st.get("element_count", 0) == 0
                        or ax_tree_menu_bar_only(st.get("tree_markdown", ""))):
                 print("  🩹 滚动连败探测到 AX 脱落，提前进入自愈")

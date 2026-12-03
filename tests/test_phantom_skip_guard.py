@@ -173,18 +173,42 @@ def test_close_all_article_tabs_closes_until_none(monkeypatch):
 
 
 def test_close_all_article_tabs_gate_decline_not_counted(monkeypatch):
-    """frontmost 闸拒绝发键（cmd_w_close False）不计入关闭数——2026-10-21
-    评审 Minor #3：旧实现无条件 closed += 1，把「没关」虚报成「关了」。"""
-    # 探测永远有标签、关闭永远被闸拒绝：max_tabs 封顶退出，计数须为 0
+    """frontmost 闸拒绝发键（cmd_w_close False）不计入关闭数，连续 2 次闸拒
+    提前退出避免 5 轮 ~3 分钟有界空转（评审 M3 + M5 显式返回 False）。"""
+    # 探测永远有标签、关闭永远被闸拒绝：连拒 2 次提前退出，计数须为 0
     monkeypatch.setattr(ima_ax_extractor, "extract_url_ax", lambda *_a: "https://mp.weixin.qq.com/s/stuck")
     attempts = []
-    monkeypatch.setattr(
-        ima_ax_extractor, "cmd_w_close",
-        lambda **_kw: attempts.append(1) and False,
-    )
+
+    def fake_close(**_kw):
+        attempts.append(1)
+        return False
+
+    monkeypatch.setattr(ima_ax_extractor, "cmd_w_close", fake_close)
 
     assert ima_ax_extractor.close_all_article_tabs() == 0
-    assert len(attempts) == 5   # max_tabs 次机会都给了，而非首次拒绝即弃
+    assert len(attempts) == 2   # 首次拒绝给一次复查机会，连拒 2 次提前止损
+
+
+def test_close_all_article_tabs_transient_decline_recovers(monkeypatch):
+    """单次焦点抖动（先 False 后 True）重置连拒计数并继续关完剩余标签。"""
+    urls = iter([
+        "https://mp.weixin.qq.com/s/t1",
+        "https://mp.weixin.qq.com/s/t1",
+        "https://mp.weixin.qq.com/s/t2",
+        None,
+    ])
+    outcomes = iter([False, True, True])
+    attempts = []
+
+    def fake_close(**_kw):
+        attempts.append(1)
+        return next(outcomes)
+
+    monkeypatch.setattr(ima_ax_extractor, "extract_url_ax", lambda *_a: next(urls))
+    monkeypatch.setattr(ima_ax_extractor, "cmd_w_close", fake_close)
+
+    assert ima_ax_extractor.close_all_article_tabs() == 2
+    assert len(attempts) == 3
 
 
 def test_close_all_article_tabs_noop_when_no_tab(monkeypatch):

@@ -5,39 +5,31 @@ import sqlite3
 
 import ima_ax_extractor
 from ima_common import init_database
-
-# ---- 滚动全败提前探测 / 轻量复活用例的脱落形态常量（与 test_ax_wedge_guard 同款）----
-
-# 仅菜单栏脱落形态（element_count 仍 >100）
-WEDGED_MD = (
-    "- [0] AXMenuBar\n"
-    "  - [1] AXMenuBarItem \"Apple\"\n"
-    "    - [2] AXMenuItem \"关于本机\"\n"
+from tests.ax_fixtures import (
+    EMPTY_TREE_STATE,
+    HEALTHY_MD,
+    HEALTHY_STATE,
+    WEDGED_MD,
+    WEDGED_STATE,
 )
-WEDGED_STATE = {"element_count": 262, "tree_markdown": WEDGED_MD}
-# 空树形态（2026-10-02 实证）
-EMPTY_TREE_STATE = {"element_count": 0, "tree_markdown": ""}
-HEALTHY_MD = (
-    "- [0] AXWindow \"AI\"\n"
-    "- [12] AXStaticText = \"个人知识库\"\n"
-)
-HEALTHY_STATE = {"element_count": 500, "tree_markdown": HEALTHY_MD}
 
 
 def _patch_light_seams(monkeypatch, light_reads):
     """滚动探测自愈用例的轻量路径桩（与 test_light_revive 同接缝）。
 
-    - run_cua_call 队列 = 轻量前置复核/成功校验的有界直读，打 _light_probe
-      标记供 parse 桩区分（校验读只需非空占位，不消耗页队列）；
+    - run_cua_call 队列 = 滚动探测（评审 M2）与轻量前置复核/成功校验的有界
+      直读，打 _light_probe 标记供 parse 桩区分（校验读只需非空占位，不消
+      耗页队列），同时记录 timeout 供断言；
     - rotate_cua_session 在 extractor 命名空间 stub；
     - conftest 的 restart_ima=False autouse 覆盖为「计数 + True」。
-    返回 {"restart": n, "rotate": n} 计数器。
+    返回 {"restart": n, "rotate": n, "timeouts": [...]} 计数器。
     """
     import ima_incremental_update
 
-    calls = {"restart": 0, "rotate": 0}
+    calls = {"restart": 0, "rotate": 0, "timeouts": []}
 
     def fake_run_cua_call(tool, params, timeout=30):
+        calls["timeouts"].append(timeout)
         st = dict(light_reads.pop(0))
         st["_light_probe"] = True
         return st
@@ -493,11 +485,12 @@ def test_scroll_burst_probe_triggers_heal(temp_db, monkeypatch, capsys):
     urls = iter(["https://mp.weixin.qq.com/s/burst-probe-a",
                  "https://mp.weixin.qq.com/s/burst-probe-b"])
     parsed_pages = []
-    # 页1 读窗健康 / 探测直读空树 / 复活后续走页2 读窗健康 / 页2 尾再探测
-    # （复活后树健康 → 不再自愈，避免二次复活）
-    states = [dict(HEALTHY_STATE), dict(EMPTY_TREE_STATE),
-              dict(HEALTHY_STATE), dict(HEALTHY_STATE)]
-    light_reads = [dict(EMPTY_TREE_STATE), dict(HEALTHY_STATE)]  # 复核=空树 / 校验=健康
+    # 页1 读窗健康 / 复活后续走页2 读窗健康
+    states = [dict(HEALTHY_STATE), dict(HEALTHY_STATE)]
+    # 有界直读序列（timeout=10，评审 M2）：
+    # 页1 滚动探测=空树 / 复核=空树 / R0 校验=健康 / 页2 滚动探测=健康（不再自愈）
+    light_reads = [dict(EMPTY_TREE_STATE), dict(EMPTY_TREE_STATE),
+                   dict(HEALTHY_STATE), dict(HEALTHY_STATE)]
 
     monkeypatch.setattr(ima_ax_extractor, "MAX_PAGES", 2)
     monkeypatch.setattr(ima_ax_extractor, "WAIT_CLICK_LOAD", 0)
@@ -528,6 +521,7 @@ def test_scroll_burst_probe_triggers_heal(temp_db, monkeypatch, capsys):
     assert "本页滚动 10/10 次失败" in out
     assert "本页无进展，停止继续滚动" not in out      # 未走到无进展停止
     assert "轻量复活 [R0]" in out and calls["restart"] == 0
+    assert calls["timeouts"] == [10, 10, 10, 10]   # 滚动探测与轻量复核/校验统一 10s 有界直读
     with sqlite3.connect(temp_db) as conn:
         saved_urls = {row[0] for row in conn.execute("SELECT url FROM articles")}
     assert {"https://mp.weixin.qq.com/s/burst-probe-a",
@@ -548,9 +542,10 @@ def test_scroll_burst_no_probe_when_healthy(temp_db, monkeypatch, capsys):
     ]
     urls = iter(["https://mp.weixin.qq.com/s/healthy-burst-a"])
     parsed_pages = []
-    # 页1 读窗 / 探测直读（健康）/ 页2 重解析读窗
-    states = [dict(HEALTHY_STATE), dict(HEALTHY_STATE), dict(HEALTHY_STATE)]
-    light_reads = []                     # 树健康：不应发生任何轻量直读
+    # 页1 读窗 / 页2 重解析读窗
+    states = [dict(HEALTHY_STATE), dict(HEALTHY_STATE)]
+    # 滚动探测直读（timeout=10，健康 → 不进入 _light_revive，无后续直读）
+    light_reads = [dict(HEALTHY_STATE)]
 
     monkeypatch.setattr(ima_ax_extractor, "MAX_PAGES", 5)
     monkeypatch.setattr(ima_ax_extractor, "WAIT_CLICK_LOAD", 0)
@@ -578,6 +573,7 @@ def test_scroll_burst_no_probe_when_healthy(temp_db, monkeypatch, capsys):
     assert "滚动连败探测到" not in out       # 树健康不触发探测自愈
     assert "轻量复活" not in out
     assert calls["restart"] == 0 and calls["rotate"] == 0
+    assert calls["timeouts"] == [10]     # 仅 1 次 10s 滚动探测，未进 _light_revive
     assert light_reads == []
     assert "本页无进展，停止继续滚动" in out  # 健康态正常停止，不被滚动失败劫持
     assert len(parsed_pages) == 2

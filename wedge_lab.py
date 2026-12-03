@@ -41,7 +41,7 @@ wedge 轻量复活计划 Phase 1 / Task 1 的一次性实验脚本，交互式�
     本脚本拉起，结束时退出（复用 cleanup 语义，只退 daemon 不动 GUI 应用）
   - osascript 仅用于 R1/R2/差分读数（交互式实验语境；生产通道门槛见 Step 6 结论）
   - Python 3.9 兼容；stdlib + 既有项目模块，无新依赖
-  - 实验脚本不入 commit（计划 Task 1 Step 7）
+  - 已单独 commit 留档（计划 Task 1 Step 7 经同意分支，不进生产路径）
 
 注意：实验期间请勿操作键鼠（cliclick 全局按键与 cua-driver 点击会相互干扰）。
 """
@@ -718,7 +718,7 @@ def conclude(results):
     if total == 0:
         conclusion = ("无有效周期，无法裁剪——检查是否需要更多开合次数（--max-cards）"
                       "或更大 --cycles 后重跑")
-    elif r0 >= 2 and r0 * 3 >= total * 2:
+    elif total >= 3 and r0 >= 2 and r0 * 3 >= total * 2:
         conclusion = ("R0 命中 {}/{}（≥2/3）→ 生产梯级 = [R0]（+R1 备用）").format(r0, total)
     elif r1 > 0 or r2 > 0:
         def _hits(name):
@@ -742,8 +742,9 @@ def conclude(results):
         conclusion = ("轻量复活全败，仅 R4（重启）有效 → 触发退守方案（计划 Task 4 末尾）："
                       "Phase 2 只做滚动探测 + restart 提速")
     else:
-        conclusion = ("混合结果无法按既定规则裁剪（R0={} R1={} R2={} R4={} 全败={} / 共{}），"
-                      "请人工研判 wedge_lab.log 后再定 Phase 2 梯级").format(
+        conclusion = ("样本不足（<3 周期）或混合结果无法按既定规则裁剪"
+                      "（R0={} R1={} R2={} R4={} 全败={} / 共{}），"
+                      "请补跑 ≥3 周期或人工研判 wedge_lab.log 后再定 Phase 2 梯级").format(
             r0, r1, r2, r4, allfail, total)
     log("结论: {}".format(conclusion))
 

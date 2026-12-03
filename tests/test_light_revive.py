@@ -23,7 +23,7 @@
    params, timeout=10)（有界直读，非 get_window_state）——成功路径按序喂
    [复核读=脱落形态, 校验读=健康形态] 两个 get_window_state 形状的返回；
 2. 页循环读窗走 get_window_state（states.pop(0) 队列，与既有 wedge 用例
-   同模式）；滚动探测点同走 get_window_state；
+   同模式）；滚动探测点走 run_cua_call(timeout=10)（评审 M2）；
 3. rotate_cua_session 经 from-import 入 extractor 命名空间，在
    ima_ax_extractor 侧 stub（清单 5 另在 ima_common 侧测真实实现）；
 4. _LIGHT_REVIVE_RUNGS 按调用时全局查找，monkeypatch 替换整表驱动梯级行为；
@@ -37,21 +37,14 @@ import sqlite3
 
 import ima_common
 import ima_ax_extractor
+from tests.ax_fixtures import (
+    EMPTY_TREE_STATE,
+    HEALTHY_MD,
+    HEALTHY_STATE,
+    WEDGED_MD,
+    WEDGED_STATE,
+)
 
-# 仅菜单栏脱落形态（element_count 仍 >100，数量阈值区分不了）
-WEDGED_MD = (
-    "- [0] AXMenuBar\n"
-    "  - [1] AXMenuBarItem \"Apple\"\n"
-    "    - [2] AXMenuItem \"关于本机\"\n"
-)
-WEDGED_STATE = {"element_count": 262, "tree_markdown": WEDGED_MD}
-# 空树形态（2026-10-02 实证）：element_count == 0
-EMPTY_TREE_STATE = {"element_count": 0, "tree_markdown": ""}
-HEALTHY_MD = (
-    "- [0] AXWindow \"AI\"\n"
-    "- [12] AXStaticText = \"个人知识库\"\n"
-)
-HEALTHY_STATE = {"element_count": 500, "tree_markdown": HEALTHY_MD}
 # 复活后重枚举出的主窗句柄（桩 rung 的返回值 / _heal_and_refresh 的刷新源；
 # 真实 R0 不换窗口身份、直接返回传入句柄——终审 I-1 后无机身内重枚举）
 NEW_HANDLE = {"pid": 9, "window_id": 9, "bounds": {"width": 1512, "height": 949}}
@@ -559,6 +552,41 @@ def test_light_revive_precheck_transient_heal_but_verify_fails(temp_db, monkeypa
     assert calls["restart"] == 1          # 校验未过照回落重启
     assert calls["rotate"] == 1           # wedge#2 走常规 R0
     assert "轻量复活 [R0]" in out
+
+
+def test_light_revive_precheck_low_element_count_falls_back_to_restart(temp_db, monkeypatch, capsys):
+    """评审 I-1：前置复核读到 1..99 半死树（非空非菜单栏，且 KB 守卫与
+    parse 非空均过）仍不得误走 precheck 原位续走——须与 rung 成功判据同构
+    校验 element_count > 100，不过即回落重启，防下一页命中低元素静默 break。"""
+    from ima_common import init_database
+
+    init_database()
+    pages = [[{"element_index": 1, "title": "半死树回落重启后续走的新文章标题足够长"}]]
+    half_dead = {"element_count": 50, "tree_markdown": HEALTHY_MD}
+    # wedge#1 precheck=50 元素（校验未过 → 回落重启）；wedge#2 常规 R0 胜出
+    states = [dict(WEDGED_STATE), dict(WEDGED_STATE),
+              dict(WEDGED_STATE), dict(WEDGED_STATE),
+              dict(HEALTHY_STATE)]
+    light_reads = [dict(half_dead),           # wedge#1 前置复核（element_count=50 <= 100）
+                   dict(WEDGED_STATE),        # wedge#2 前置复核（脱落，过）
+                   dict(HEALTHY_STATE)]       # wedge#2 成功校验
+    urls = iter(["https://mp.weixin.qq.com/s/precheck-low-count-save"])
+
+    calls, _, _ = _patch_light_walk(
+        monkeypatch, max_pages=3, states=states, light_reads=light_reads,
+        pages=pages, urls=urls)
+
+    asyncio.run(ima_ax_extractor.extract_articles(1, 1, "AI"))
+
+    out = capsys.readouterr().out
+    assert "轻量复活前置复核树非脱落形态（element_count=50）但校验未过" in out
+    assert "轻量复活 [precheck]" not in out
+    assert calls["restart"] == 1
+    assert calls["rotate"] == 1
+    assert "轻量复活 [R0]" in out
+    with sqlite3.connect(temp_db) as conn:
+        saved = {row[0] for row in conn.execute("SELECT url FROM articles")}
+    assert "https://mp.weixin.qq.com/s/precheck-low-count-save" in saved
 
 
 def test_light_revive_precheck_empty_tree_form_proceeds_to_rungs(temp_db, monkeypatch, capsys):

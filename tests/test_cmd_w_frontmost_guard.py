@@ -76,6 +76,40 @@ class TestImaIsFrontmost:
         monkeypatch.setattr(ima_common, "cua_call", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("daemon dead")))
         assert ima_is_frontmost() is False
 
+    def test_lsappinfo_empty_front_falls_back_to_cua(self, monkeypatch):
+        """评审 M4：lsappinfo front 输出空串 → 落通道2 cua list_apps（timeout=5）。"""
+        monkeypatch.setattr(
+            ima_common.subprocess, "run",
+            lambda cmd, **_kw: SimpleNamespace(stdout="", returncode=0),
+        )
+        captured = {}
+
+        def fake_cua(tool, params, timeout=30):
+            captured["timeout"] = timeout
+            return '{"apps": [{"bundle_id": "com.tencent.imamac", "active": true}]}'
+
+        monkeypatch.setattr(ima_common, "cua_call", fake_cua)
+        assert ima_is_frontmost() is True
+        assert captured["timeout"] == 5
+
+    def test_lsappinfo_unmatched_bundle_falls_back_to_cua(self, monkeypatch):
+        """评审 M4：lsappinfo info 未含 bundleID 字段 → 静默落通道2。"""
+        def weird_info(cmd, **_kw):
+            if cmd[:2] == ["lsappinfo", "front"]:
+                return SimpleNamespace(stdout="ASN:0x0-0x14014:\n", returncode=0)
+            return SimpleNamespace(stdout="unexpected output\n", returncode=0)
+
+        monkeypatch.setattr(ima_common.subprocess, "run", weird_info)
+        captured = {}
+
+        def fake_cua(tool, params, timeout=30):
+            captured["timeout"] = timeout
+            return '{"apps": [{"bundle_id": "com.tencent.imamac", "active": false}]}'
+
+        monkeypatch.setattr(ima_common, "cua_call", fake_cua)
+        assert ima_is_frontmost() is False
+        assert captured["timeout"] == 5
+
 
 class TestCmdWCloseFrontmostGuard:
     def _patch_common(self, monkeypatch, frontmost_seq, url_after_close):

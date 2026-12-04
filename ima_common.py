@@ -14,6 +14,7 @@ import subprocess
 from contextlib import closing
 from datetime import datetime, timedelta
 from pathlib import Path
+from urllib.parse import urlparse
 
 # ==================== 配置 ====================
 
@@ -33,6 +34,11 @@ def is_ima_app_name(app_name: str) -> bool:
 
 
 DB_FILE = Path(__file__).parent / "ima_articles.db"
+
+# 提取器（AX / IndexedDB）stdout 末行机器可读结果的前缀：调度侧取最后一个带此前缀
+# 的行解析 JSON，取代/兜底 stdout 日志正则（措辞一改就漏计，已两次漏补扫）。
+# AX / IDB 提取器与 ima_incremental_update 共用此单源常量，不得各写各的字面量。
+RESULT_PREFIX = "@@RESULT@@ "
 
 
 def find_cliclick():
@@ -495,6 +501,98 @@ def get_save_wall_cooldown_remaining(now: datetime = None) -> int:
     return max(0, int(remaining))
 
 
+# ==================== URL 规范化 ====================
+
+def normalize_url(url: str) -> str:
+    """
+    规范化 URL，去除不影响文章内容的动态参数。
+
+    保证以下性质：
+      - 幂等：反复应用得到相同结果
+      - 顺序无关：长格式核心参数 (__biz/mid/idx/sn) 任意顺序都规范化到同一结果
+      - 无碰撞：不把两条不同 URL 折叠到同一规范形式
+
+    主要处理平台：
+      - 微信短格式 (/s/ARTICLE_ID)：去除全部 ? 参数和 # 锚点
+      - 微信长格式 (/s?__biz=...&mid=...&idx=...&sn=...)：仅保留四个核心参数并排序
+      - 知乎：去除全部动态参数
+      - 通用：去除追踪参数（utm_*, ref, source, from, scene, _t, ...），保留其余并排序
+
+    已知限制（不在本层修复）：
+      微信短格式 /s/ID 与长格式 /s?__biz=..&mid=.. 指向同一篇文章时，
+      在不发起网络请求的前提下无法判定等价。跨形式去重需要在 saver/extractor
+      层通过 URL 解析回调或额外索引列处理。
+
+    Args:
+        url: 原始 URL
+
+    Returns:
+        规范化后的 URL；空输入原样返回
+    """
+    if not url:
+        return url
+
+    # 先去除 #fragment（如微信 #rd），保证所有后续分支不必重复处理
+    url = url.split('#', 1)[0]
+
+    # hostname 精确匹配（与 save_article 白名单一致，review PR#12 #2：
+    # 子串匹配会让含 mp.weixin.qq.com 的非微信 URL 误入微信规范化分支）
+    if urlparse(url).hostname == 'mp.weixin.qq.com':
+        # 短格式: /s/ARTICLE_ID — 去除所有查询参数
+        if '/s/' in url:
+            return url.split('?', 1)[0]
+
+        # 长格式: /s?__biz=...&mid=...&idx=...&sn=...（核心参数按固定顺序规范）
+        if '?' in url:
+            base, params = url.split('?', 1)
+            param_list = params.split('&')
+            # 按 (__biz, mid, idx, sn) 固定顺序排列核心参数；
+            # 任意输入顺序都映射到同一规范形式（顺序无关性）
+            core_order = ('__biz', 'mid', 'idx', 'sn')
+            core_params = []
+            for key in core_order:
+                for p in param_list:
+                    if p.split('=', 1)[0] == key:
+                        core_params.append(p)
+                        break
+            if core_params:
+                return f"{base}?{'&'.join(core_params)}"
+            # 无核心参数：fall through 到通用处理，避免不同 URL 折叠到 bare base
+            # （例如 /s?scene=1 与 /s?scene=2 不应都折叠成 /s）
+
+    # 知乎：去除所有动态参数
+    if 'zhihu.com' in url:
+        return url.split('?', 1)[0]
+
+    # 通用（含上面 fall-through 的微信长格式无核心参数情形）：
+    # 去除追踪参数，保留内容参数。两类匹配：
+    #   (1) 前缀匹配：仅 'utm_'（行业标准追踪前缀，无歧义）
+    #   (2) 精确匹配：'ref'/'source' 等单字追踪参数必须精确匹配，
+    #       不能 startswith——否则会误剥 'ref_id'/'source_id' 等内容参数，
+    #       导致不同内容的 URL 折叠到同一规范形式 → UNIQUE 约束触发误判重复 → 漏存。
+    if '?' in url:
+        base, params = url.split('?', 1)
+        param_list = params.split('&')
+        # 仅 'utm_' 用前缀匹配（无歧义）；其余单字追踪参数用精确匹配
+        TRACKING_EXACT = {
+            'ref', 'ref_src', 'ref_url',  # 不剥 'ref_id'（内容参数）
+            'source', 'from', 'scene', 'sessionid',
+            'share', 'clicktime', '_t', 'timestamp',
+        }
+        kept = []
+        for param in param_list:
+            key = param.split('=', 1)[0]
+            if key.startswith('utm_'):
+                continue
+            if key in TRACKING_EXACT:
+                continue
+            kept.append(param)
+        kept.sort()
+        return f"{base}?{'&'.join(kept)}" if kept else base
+
+    return url
+
+
 def verify_urls_canonical(db_file=None):
     """
     自检 articles 表所有 URL 是否已规范化。
@@ -507,9 +605,6 @@ def verify_urls_canonical(db_file=None):
       List[Tuple[int, str, str]] — (id, current_url, canonical_url)
       空列表表示所有 URL 已规范。
     """
-    # 局部导入避免循环依赖（ima_ax_extractor 导入 ima_common）
-    from ima_ax_extractor import normalize_url
-
     db_path = db_file or DB_FILE
     non_canonical = []
     with closing(sqlite3.connect(db_path)) as conn:

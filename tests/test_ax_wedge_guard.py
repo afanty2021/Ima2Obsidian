@@ -322,8 +322,13 @@ def test_wedge_heal_at_page_start_recovers_and_continues(temp_db, monkeypatch):
     assert calls["restart"] <= ima_ax_extractor.MAX_WEDGE_RESTARTS_PER_KB
 
 
-def test_wedge_heal_mid_card_resumes_and_retries_card(temp_db, monkeypatch):
-    """卡间脱落 → 自愈 → 弃卡重解析当前页（不滚动），已完成卡去重跳过、弃卡补试成功"""
+@pytest.mark.parametrize("stop_on_known", [False, True],
+                         ids=["default", "stop_on_known"])
+def test_wedge_heal_mid_card_resumes_and_retries_card(temp_db, monkeypatch, stop_on_known):
+    """卡间脱落 → 自愈 → 弃卡重解析当前页（不滚动），已完成卡去重跳过、弃卡补试成功
+
+    stop_on_known（IDB 回落补扫模式）变体：自愈续走路径必须与默认模式逐项相同——
+    补扫即停分支位于宽限判定之后，宽限内不得截停重解析页。"""
     import ima_incremental_update
     from ima_common import init_database
 
@@ -395,7 +400,8 @@ def test_wedge_heal_mid_card_resumes_and_retries_card(temp_db, monkeypatch):
     monkeypatch.setattr(ima_ax_extractor, "scroll_down", fake_scroll)
     monkeypatch.setattr(ima_ax_extractor.time, "sleep", lambda _s: None)
 
-    asyncio.run(ima_ax_extractor.extract_articles(1, 1, "AI"))
+    result = asyncio.run(ima_ax_extractor.extract_articles(
+        1, 1, "AI", stop_on_known=stop_on_known))
 
     with sqlite3.connect(temp_db) as conn:
         saved_urls = {row[0] for row in conn.execute("SELECT url FROM articles")}
@@ -406,6 +412,9 @@ def test_wedge_heal_mid_card_resumes_and_retries_card(temp_db, monkeypatch):
     assert clicked == [1, 2, 2]
     # 自愈页不得滚动（滚动会跳过未处理的弃卡）——仅页 2 走完后的正常翻页滚动一批
     assert len(scrolls) == 10
+    # 两种模式结果一致：补扫即停分支不得介入自愈续走
+    assert result["aborted"] is False
+    assert result["new"] == 2
 
 
 def test_wedge_mid_list_heal_descends_past_processed_pages(temp_db, monkeypatch):
@@ -848,3 +857,214 @@ def test_empty_tree_budget_exhausted_aborts_without_clicks(temp_db, monkeypatch,
     assert "0 元素" in out, f"中止消息应明示空树根因，实际: {out[-500:]}"
     with sqlite3.connect(temp_db) as conn:
         assert conn.execute("SELECT COUNT(*) FROM articles").fetchone()[0] == 0
+
+
+# ==================== 滚动能力缺失快速熔断 ====================
+
+class _CuaErr(RuntimeError):
+    """带结构化错误码 stdout 的驱动失败（形状同 0.31 实测：顶层 code）。"""
+    def __init__(self, code, msg="exit 1"):
+        super().__init__(msg)
+        self.stdout = json.dumps({"code": code})
+
+
+class TestScrollCapabilityFastAbort:
+    """screenshot_context_missing 同签名连败跨自愈仍在 → 快速优雅中止。
+
+    背景（2026-12-04 定性）：本机 10-22 起 scroll 全灭——0.31 纯树模式下 x/y
+    兜底滚动永远建不了 screenshot context（屏幕录制 TCC 缺失），重启自愈治不了
+    授权缺失，只会重复「短健康期→标签页开合→再脱落」风暴（5 连重启 8 分钟仅得
+    缓存窗口内 6 篇）。熔断条件刻意保守：同签名连败 ≥ 两轮完整 burst（20 次）
+    且至少已重启自愈 1 次（证明重启无效），否则维持既有 wedge 路径不变。
+
+    滚动链路走**真** scroll_down + 真 run_cua_call，只在 cua-driver CLI 边界
+    （cua_call）打桩；_patch_common 把 scroll_down 桩成 None 返回，须恢复原函数。
+    """
+
+    def _patch_walk(self, monkeypatch, *, mode, probe, restarts,
+                    url="https://mp.weixin.qq.com/s/jia", max_pages=10):
+        import ima_incremental_update
+        from ima_common import init_database
+        init_database()
+        real_scroll_down = ima_ax_extractor.scroll_down
+        real_run_cua_call = ima_ax_extractor.run_cua_call
+        monkeypatch.setattr(ima_ax_extractor, "MAX_PAGES", max_pages)
+        monkeypatch.setattr(ima_ax_extractor, "MAX_WEDGE_RESTARTS_PER_KB", 5)
+        monkeypatch.setattr(ima_ax_extractor, "get_ima_main_window",
+                            lambda: {"pid": 9, "window_id": 9,
+                                     "bounds": {"width": 1512, "height": 949}})
+        calls = {"restart": 0, "scroll": 0}
+
+        def fake_restart():
+            calls["restart"] += 1
+            restarts["n"] = calls["restart"]
+            probe["current"] = dict(probe["after_heal"])
+            # 仅显式给 code_after_heal 才翻转（storm 场景自愈后仍失败）
+            if "code_after_heal" in mode:
+                mode["code"] = mode["code_after_heal"]
+            return True
+
+        monkeypatch.setattr(ima_incremental_update, "restart_ima", fake_restart)
+        monkeypatch.setattr(ima_incremental_update, "navigate_to_kb",
+                            lambda kb, allow_restart=True: True)
+        _patch_common(monkeypatch)
+        # _patch_common 把 scroll_down 桩成 None 返回、run_cua_call 桩成 None
+        # （轻量梯级防打真 daemon）；本组用例要真滚动链路，二者都恢复原函数
+        # ——cua_call 已被换成下方 fake，真 run_cua_call 打不到真 daemon
+        monkeypatch.setattr(ima_ax_extractor, "scroll_down", real_scroll_down)
+        monkeypatch.setattr(ima_ax_extractor, "run_cua_call", real_run_cua_call)
+        # 真链路会走到 _light_revive 的 R0 梯级：真 rotate_cua_session 会改写
+        # ima_common.CUA_SESSION（模块级，test_cua_token_migration 按导入时值
+        # 断言）、清空 _ELEMENT_TOKENS，且其内部 run_cua 不经本文件 fake 的
+        # cua_call，会打真 daemon——必须桩掉；rung 仍会推进 _SESSION_ROTATE_SEQ，
+        # 一并记录原值由 monkeypatch 还原
+        monkeypatch.setattr(ima_ax_extractor, "rotate_cua_session",
+                            lambda _label: None)
+        monkeypatch.setattr(ima_ax_extractor, "_SESSION_ROTATE_SEQ",
+                            ima_ax_extractor._SESSION_ROTATE_SEQ)
+        monkeypatch.setattr(ima_common, "CUA_SESSION", ima_common.CUA_SESSION)
+        monkeypatch.setattr(ima_common, "_ELEMENT_TOKENS",
+                            ima_common._ELEMENT_TOKENS)
+
+        healthy = json.dumps({"element_count": 500, "tree_markdown": HEALTHY_MD})
+
+        def fake_cua_call(tool, params, timeout=30):
+            if tool == "get_window_state":
+                # walk 起始的健康检查/页解析读恒健康；burst 之后的脱落探测
+                # （scrolls>0）才走 probe 剧本（首读即空树会在 walk 入口被中止）
+                return (healthy if calls["scroll"] == 0
+                        else json.dumps(probe["current"]))
+            if tool == "scroll":
+                calls["scroll"] += 1
+                if mode["code"]:
+                    raise _CuaErr(mode["code"])
+                return ""
+            return "{}"
+
+        monkeypatch.setattr(ima_ax_extractor, "cua_call", fake_cua_call)
+        monkeypatch.setattr(ima_ax_extractor, "parse_articles_from_tree",
+                            lambda _s, _kb: [
+                                {"element_index": 1,
+                                 "title": "新文章甲的标题足够长以通过幻影校验"}])
+        monkeypatch.setattr(ima_ax_extractor, "_scroll_local_coords",
+                            lambda _wid: {"x": 700, "y": 400})
+        monkeypatch.setattr(ima_ax_extractor, "click_element",
+                            lambda _p, _w, _i: True)
+        monkeypatch.setattr(ima_ax_extractor, "extract_url_ax",
+                            lambda *_a: url)
+        monkeypatch.setattr(ima_ax_extractor, "extract_title_ax",
+                            lambda: "新文章甲的标题足够长以通过幻影校验")
+        monkeypatch.setattr(ima_ax_extractor.time, "sleep", lambda _s: None)
+        return calls
+
+    def test_storm_aborts_after_one_heal_without_more_restarts(self, temp_db,
+                                                               monkeypatch, capsys):
+        """12-04 风暴几何：页1 滚动全败(能力码)+空树 → 自愈 1 次 → 页 2 再全败
+        → 熔断中止，不再第 2 次重启（旧路径要烧满 5 次重启）。"""
+        mode = {"code": "screenshot_context_missing"}
+        probe = {"current": dict(EMPTY_TREE_STATE), "after_heal": dict(HEALTHY_STATE)}
+        restarts = {"n": 0}
+        calls = self._patch_walk(monkeypatch, mode=mode, probe=probe,
+                                 restarts=restarts)
+
+        result = asyncio.run(ima_ax_extractor.extract_articles(1, 1, "AI"))
+
+        out = capsys.readouterr().out
+        assert "滚动能力缺失" in out
+        assert "中止本库提取" in out
+        assert result["aborted"] is True
+        assert result["abort_reason"] == "scroll_capability"
+        assert calls["restart"] == 1          # 一次自愈证明重启无效即熔断
+        assert calls["scroll"] == 20          # 两轮 burst 即止，不再空转
+
+    def test_success_after_heal_resets_streak_and_never_aborts(self, temp_db,
+                                                               monkeypatch, capsys):
+        """自愈后滚动恢复（如 TCC 已授权）：streak 清零，熔断不触发，照常续走。"""
+        mode = {"code": "screenshot_context_missing", "code_after_heal": None}
+        probe = {"current": dict(EMPTY_TREE_STATE), "after_heal": dict(HEALTHY_STATE)}
+        restarts = {"n": 0}
+        self._patch_walk(monkeypatch, mode=mode, probe=probe, restarts=restarts)
+
+        result = asyncio.run(ima_ax_extractor.extract_articles(1, 1, "AI"))
+
+        out = capsys.readouterr().out
+        assert "中止本库提取" not in out
+        assert result["aborted"] is False
+        assert restarts["n"] == 1
+        assert ima_ax_extractor._SCROLL_CAP_STREAK == 0   # 滚动成功清零
+
+    def test_no_abort_before_first_heal_even_at_full_streak(self, temp_db,
+                                                            monkeypatch, capsys):
+        """未重启过（heals==0）时即便满 streak 也不熔断：首轮 burst 后的自愈
+        机会必须保留（既有 wedge 路径对真 AX 脱落仍然有效）。"""
+        mode = {"code": "screenshot_context_missing"}
+        probe = {"current": dict(HEALTHY_STATE), "after_heal": dict(HEALTHY_STATE)}
+        calls = self._patch_walk(monkeypatch, mode=mode, probe=probe,
+                                 restarts={"n": 0}, url=None)
+
+        result = asyncio.run(ima_ax_extractor.extract_articles(1, 1, "AI"))
+
+        out = capsys.readouterr().out
+        assert "滚动能力缺失" not in out
+        assert "中止本库提取" not in out
+        assert result["aborted"] is False
+        assert calls["restart"] == 0
+
+    def test_other_signature_resets_streak(self, temp_db, monkeypatch, capsys):
+        """非能力签名（如 stale_element_token）失败把 streak 清零：只有恒定
+        能力签名才熔断，偶发驱动抖动不得误熔断。"""
+        mode = {"code": None}
+        probe = {"current": dict(HEALTHY_STATE), "after_heal": dict(HEALTHY_STATE)}
+        calls = self._patch_walk(monkeypatch, mode=mode, probe=probe,
+                                 restarts={"n": 0}, url=None)
+        counter = {"n": 0}
+        base = ima_ax_extractor.cua_call
+
+        def counting(tool, params, timeout=30):
+            if tool == "scroll":
+                counter["n"] += 1
+                mode["code"] = ("screenshot_context_missing"
+                                if counter["n"] <= 5 else "stale_element_token")
+            return base(tool, params, timeout=timeout)
+
+        monkeypatch.setattr(ima_ax_extractor, "cua_call", counting)
+
+        result = asyncio.run(ima_ax_extractor.extract_articles(1, 1, "AI"))
+
+        assert result["aborted"] is False
+        assert calls["restart"] == 0
+        assert ima_ax_extractor._SCROLL_CAP_STREAK == 0
+
+    def test_run_cua_call_records_last_driver_error_code(self, monkeypatch):
+        """run_cua_call 失败时把结构化错误码存到模块级（x/y 兜底路径的签名
+        来源——run_cua_call 内部吞异常，码必须另存）；成功时清零。"""
+        monkeypatch.setattr(
+            ima_ax_extractor, "cua_call",
+            lambda *_a, **_k: (_ for _ in ()).throw(_CuaErr("screenshot_context_missing")))
+        assert ima_ax_extractor.run_cua_call("scroll", {"pid": 1}) is None
+        assert ima_ax_extractor._LAST_DRIVER_ERROR_CODE \
+            == "screenshot_context_missing"
+
+        monkeypatch.setattr(ima_ax_extractor, "cua_call", lambda *_a, **_k: "{}")
+        ima_ax_extractor.run_cua_call("click", {"pid": 1})
+        assert ima_ax_extractor._LAST_DRIVER_ERROR_CODE is None
+
+    def test_xy_fallback_failure_notes_capability_streak(self, monkeypatch, capsys):
+        """真 scroll_down 的 x/y 兜底失败把能力签名计入 streak（端到端记录链）。"""
+        old_streak = getattr(ima_ax_extractor, "_SCROLL_CAP_STREAK", 0)
+        monkeypatch.setattr(
+            ima_ax_extractor, "cua_call",
+            lambda *_a, **_k: (_ for _ in ()).throw(_CuaErr("screenshot_context_missing")))
+        monkeypatch.setattr(ima_ax_extractor, "get_window_state",
+                            lambda _p, _w: {"element_count": 5,
+                                            "tree_markdown": '- [0] AXWindow "AI"'})
+        monkeypatch.setattr(ima_ax_extractor, "_scroll_local_coords",
+                            lambda _wid: {"x": 700, "y": 400})
+        try:
+            ima_ax_extractor._SCROLL_CAP_STREAK = 0
+            assert ima_ax_extractor.scroll_down(777, 888, 3) is False
+            assert ima_ax_extractor._SCROLL_CAP_STREAK == 1
+        finally:
+            ima_ax_extractor._SCROLL_CAP_STREAK = old_streak
+            ima_ax_extractor._SCROLL_AREA.pop((777, 888), None)
+        assert "screenshot_context_missing" in capsys.readouterr().out

@@ -28,7 +28,7 @@ def temp_db(tmp_path, monkeypatch):
     # patch 每个用到 DB_FILE 的模块的模块级属性
     for mod_name in ("ima_common", "ima_ax_extractor", "ima_obsidian_saver",
                      "ima_incremental_update", "reclaim_clippings",
-                     "migrate_normalize_urls"):
+                     "migrate_normalize_urls", "ima_idb_extractor"):
         mod = importlib.import_module(mod_name)
         if hasattr(mod, "DB_FILE"):
             monkeypatch.setattr(mod, "DB_FILE", db_path)
@@ -113,6 +113,18 @@ def seeded_db(temp_db):
     conn.commit()
     conn.close()
     return temp_db
+
+
+@pytest.fixture(autouse=True)
+def _isolate_idb_blob_root(tmp_path, monkeypatch):
+    """测试不得读真实 IMA 的 IndexedDB 缓存（机器相关数据；IDB 成为提取主路径后，
+    走真实 update_knowledge_base 的用例若不隔离，结果会随本机缓存状态漂移）。
+
+    默认指向空目录 = 「缓存不可用」。需要 blob 数据的用例自建目录并显式覆盖
+    IDB_BLOB_ROOT（见 test_idb_extractor），或直接桩 ima_idb_extractor.run。
+    """
+    mod = importlib.import_module("ima_idb_extractor")
+    monkeypatch.setattr(mod, "IDB_BLOB_ROOT", tmp_path / "idb-empty")
 
 
 @pytest.fixture(autouse=True)

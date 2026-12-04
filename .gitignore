@@ -44,3 +44,6 @@ last_incremental_run.json
 
 # Claude Code memory
 MEMORY/
+
+# ZCode session artifacts (plans)
+.zcode/

@@ -16,15 +16,19 @@ IMA 增量更新脚本 — 每日自动提取新增文章并保存到 Obsidian
 """
 
 import argparse
+import contextlib
 import fcntl
+import io
 import json
 import os
 import subprocess
 import sys
 import threading
 import time
-from datetime import datetime
+import traceback
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import Optional
 
 # 导入公共模块
 import ima_common
@@ -35,11 +39,30 @@ from ima_common import (
     ensure_ima_appnap_disabled,
     save_snapshot_and_report_drift,
     get_ima_main_window, ensure_appnap_disabled,
-    get_save_wall_cooldown_remaining,
+    get_save_wall_cooldown_remaining, RESULT_PREFIX,
 )
 
 # 提取器子进程总预算（秒）：到点强杀（threading.Timer），防止病态场景拖穿夜窗
 EXTRACTOR_BUDGET_SECONDS = 3600
+
+# IDB 快速路径的缓存新鲜度：导航触发 IMA 重拉列表并重写 IndexedDB blob（blob 文件名
+# 是递增序号而非内容哈希，mtime 即「本轮是否刷新」的可靠信号），只采用「本进程启动
+# 以来重写过」的 blob。锚点取进程启动而非导航时刻：IMA 被本进程拉起时会自动刷新
+# 上次停留的库，那次刷新发生在该库的导航之前，同样是有效的新鲜数据。
+#   - IDB_SETTLE_SECONDS：首读预算（导航返回时 blob 通常已落盘，零等待）；
+#   - 未刷新 → 主动再点一次侧边栏导航（ensure_ima_ready 在 IMA 本就停在该库页面时
+#     不导航；实测再点一次会触发重拉），重读预算 IDB_REFRESH_TIMEOUT；
+#   - 仍不刷新（写入慢 / IMA 行为变更）→ 不采用缓存，回落 AX。
+# 未刷新的缓存可能缺最新条目（真实发生过：12-03 导航失败的库 blob 停在 12-01），
+# 宁多花一次导航也不能静默漏提。
+IDB_SETTLE_SECONDS = 2.0
+IDB_REFRESH_TIMEOUT = 10.0
+RUN_STARTED_AT = time.time()
+# run 级滚动能力熔断：AX 以 abort_reason="scroll_capability" 中止（screenshot_
+# context_missing 同签名连败且重启自愈无效——授权/驱动级缺失对所有库同等成立）
+# 后置位，本轮其余库直接跳过 AX 子进程，不再每库烧约 2 分钟自愈风暴。进程级
+# 状态：下轮 / 17:10 门控自然复位，滚动能力恢复即回到正常路径。
+_AX_SCROLL_CAPABILITY_DEAD = False
 
 # 整轮增量更新的保存预算（跨知识库共享）：风控按账号计，一轮 5 库各开 N 页与
 # 单库开 5N 页等价。2026-09-27 积压日单库连开 ~13 页即触墙，正常日全轮 ~5-15 页
@@ -953,7 +976,7 @@ def _parse_extractor_stats(stdout):
     「中止本库提取」标记同理（10/2 评审 Important #1）：AX 脱落自愈预算耗尽
     时提取器优雅 break、exit 0，若本次失败恰为 0（截断点前的卡全部入库），
     该库会被计成功、17:10 门控不补扫——截断点以下的新文要等列表翻页才可见。
-    故见标记即把 failed 抬到 ≥1，武装门控。
+    故见标记即把 failed 抬到 ≥1，武装门控（与结构化路径共用 _arm_abort_marker）。
     """
     new_count = 0
     skipped_count = 0
@@ -976,47 +999,124 @@ def _parse_extractor_stats(stdout):
             except (ValueError, IndexError):
                 pass
 
-    if "中止本库提取" in stdout and extract_failed == 0:
-        # 自愈预算耗尽/自愈后窗口丢失的优雅中止（exit 0）：不计失败会让
-        # 17:10 门控漏补扫（见 docstring）；已计失败则不重复抬
-        extract_failed = 1
-
-    return {"new": new_count, "skipped": skipped_count, "failed": extract_failed}
+    return {"new": new_count, "skipped": skipped_count,
+            "failed": _arm_abort_marker(extract_failed, "中止本库提取" in stdout)}
 
 
-def update_knowledge_base(kb_name: str, dry_run: bool = False) -> dict:
+def _arm_abort_marker(extract_failed: int, aborted: bool) -> int:
+    """wedge 优雅中止（exit 0）时把 failed 抬到 ≥1；已计失败则不重复抬（见上）。"""
+    if aborted and extract_failed == 0:
+        return 1
+    return extract_failed
+
+
+def _parse_result_line(stdout) -> Optional[dict]:
+    """取 stdout 中**最后一个**以 RESULT_PREFIX 开头的行的 JSON（结构化结果契约）。
+
+    返回 dict；没有结果行 / JSON 损坏 / 不是对象 → None，调用方回落
+    _parse_extractor_stats 正则兜底。不要求是物理最后一行：stderr 合并进流，
+    告警或 traceback 可能排在结果行之后。最后一个结果行损坏时同样返回 None
+    （不拿更早的结果冒充最终态）。
     """
-    更新单个知识库
+    result = None
+    for raw in stdout.split("\n"):
+        line = raw.strip()
+        if not line.startswith(RESULT_PREFIX):
+            continue
+        try:
+            payload = json.loads(line[len(RESULT_PREFIX):])
+        except ValueError:
+            result = None
+            continue
+        result = payload if isinstance(payload, dict) else None
+    return result
 
-    返回统计信息: {new, skipped, failed}
+
+def _stats_from_result(payload) -> Optional[dict]:
+    """结构化结果 → {new, skipped, failed}（与 _parse_extractor_stats 同口径）。
+
+    字段缺失或非整数 → None（调用方回落正则）：契约变了就别硬解析。
+    aborted=True 是提取器自身的中止标志（与「中止本库提取」日志锚点由同一处写入）。
     """
-    log(f"\n{'='*50}")
-    log(f"开始更新知识库: {kb_name}")
-    log(f"{'='*50}")
+    try:
+        counts = [payload[k] for k in ("new", "skipped", "failed")]
+    except (KeyError, TypeError):
+        return None
+    if any(isinstance(v, bool) or not isinstance(v, int) for v in counts):
+        return None
+    new, skipped, failed = counts
+    stats = {"new": new, "skipped": skipped,
+             "failed": _arm_abort_marker(failed, payload.get("aborted") is True)}
+    if payload.get("abort_reason"):
+        stats["abort_reason"] = payload["abort_reason"]
+    return stats
 
-    # 激活 IMA 并确保就绪
-    activate_ima()
 
-    # 等待确认在目标知识库
-    if not dry_run:
-        if not ensure_ima_ready(kb_name, timeout=60):
-            log(f"⚠️  无法确认在 {kb_name} 知识库，跳过")
-            return {"new": 0, "skipped": 0, "failed": 1}
+def _utc_timestamp() -> str:
+    """与 SQLite CURRENT_TIMESTAMP 同格式的 UTC 时间戳（'YYYY-MM-DD HH:MM:SS'）。"""
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
 
+
+def _run_idb(kb_name: str, dry_run: bool, fresh_since: Optional[float],
+             wait_seconds: float):
+    """进程内跑 IDB 快速提取，捕获其 stdout 供调用方逐行转进日志。
+
+    返回 (ExtractResult 或 None, 输出行)。任何异常（含模块导入失败）都吞掉并
+    返回 (None, 行)——快速路径绝不能拖垮既有的 AX 路径；None 即「回落 AX」。
+    惰性导入 ima_idb_extractor 同理：新模块的导入期问题不影响本脚本其余流程。
+    """
+    buf = io.StringIO()
+    result = None
+    try:
+        import ima_idb_extractor
+        with contextlib.redirect_stdout(buf):
+            result = ima_idb_extractor.run(
+                kb_name, dry_run=dry_run, fresh_since=fresh_since,
+                wait_seconds=wait_seconds)
+    except Exception:
+        log("❌ IDB 提取异常，回落 AX 提取器：\n" + traceback.format_exc())
+    lines = [ln for ln in buf.getvalue().splitlines() if ln.strip()]
+    return result, lines
+
+
+def _idb_with_refresh(kb_name: str):
+    """实跑的 IDB 提取：缓存未刷新时主动再导航一次触发 IMA 重拉，然后重读。
+
+    ensure_ima_ready 在 IMA 本就停在目标库页面时不导航，缓存不会重写。此时直接
+    回落 AX 的代价极高（2026-12-04 实跑：误判一份 1 分钟旧的缓存 → AX 立刻撞
+    wedge、连重启 5 次；同轮走 IDB 的库 0.08s 完成），而再点一次侧边栏实测会触发
+    重拉并重写 blob——先救一把。再导航失败则不再白等一轮刷新预算。
+
+    每次读盘的输出随即转进日志（决策行必须排在其依据之后）。返回 ExtractResult
+    或 None；source=="ax"/None 表示须回落 AX。
+    """
+    idb, lines = _run_idb(kb_name, False, RUN_STARTED_AT, IDB_SETTLE_SECONDS)
+    _log_idb_lines(lines)
+    if idb is None or idb.source == "idb":
+        return idb
+    log("⚠️  IDB 缓存在本次运行期间未刷新（IMA 可能本就停在该库页面，未发生导航）")
+    log("↻  重新点击侧边栏导航，触发 IMA 重拉列表…")
+    if not navigate_to_kb(kb_name, allow_restart=False):
+        log("⚠️  重新导航失败，缓存未刷新")
+        return idb
+    idb, lines = _run_idb(kb_name, False, RUN_STARTED_AT, IDB_REFRESH_TIMEOUT)
+    _log_idb_lines(lines)
+    if idb is not None and idb.source == "idb":
+        log("✅ 重新导航后缓存已刷新，采用 IDB 快速路径")
+        return idb
+    log("⚠️  IDB 缓存仍未刷新，可能缺少最新条目，不采用")
+    return idb                # 重读异常时为 None，调用方同样回落 AX
+
+
+def _run_ax_extractor(kb_name: str, extra_args=()) -> Optional[dict]:
+    """AX 提取器子进程（回落 / 补扫路径）。返回统计；窗口丢失、启动失败、预算
+    超杀、非零退出等失败返回 None（原因已记日志），由调用方计知识库失败。
+    """
     # 获取 IMA 窗口
     window = get_ima_main_window()
     if not window:
         log("❌ 未找到 IMA 窗口")
-        return {"new": 0, "skipped": 0, "failed": 1}
-
-    pid = window["pid"]
-    window_id = window["window_id"]
-
-    log(f"✅ 确认在 {kb_name} 知识库")
-
-    if dry_run:
-        log(f"[DRY RUN] 将提取 {kb_name} 知识库新增文章")
-        return {"new": 0, "skipped": 0, "failed": 0}
+        return None
 
     # 调用提取器前再次激活 IMA，确保窗口在前台
     log("激活 IMA 窗口...")
@@ -1028,7 +1128,8 @@ def update_knowledge_base(kb_name: str, dry_run: bool = False) -> dict:
         "python3",
         "-u",  # 禁用输出缓冲，实时查看提取进度
         Path(__file__).parent / "ima_ax_extractor.py",
-        "--src", kb_name
+        "--src", kb_name,
+        *extra_args,
     ]
 
     log(f"执行提取器...")
@@ -1046,7 +1147,7 @@ def update_knowledge_base(kb_name: str, dry_run: bool = False) -> dict:
         )
     except Exception as e:
         log(f"❌ 提取器启动失败: {e}")
-        return {"new": 0, "skipped": 0, "failed": 1}
+        return None
 
     stdout_lines = []
     tty = sys.stdout.isatty()
@@ -1074,15 +1175,111 @@ def update_knowledge_base(kb_name: str, dry_run: bool = False) -> dict:
 
     if proc.returncode == -9:
         log(f"❌ {kb_name} 提取超时（{EXTRACTOR_BUDGET_SECONDS}s 预算，已强制终止）")
-        return {"new": 0, "skipped": 0, "failed": 1}
+        return None
     if proc.returncode != 0:
         log(f"❌ 提取器执行失败 (exit {proc.returncode})")
-        return {"new": 0, "skipped": 0, "failed": 1}
+        return None
 
-    # 解析统计信息（含「本次失败」——逐篇提取失败不计入会让门控误判全成功）
-    stats = _parse_extractor_stats("\n".join(stdout_lines))
-    new_count = stats["new"]
-    skipped_count = stats["skipped"]
+    # 解析统计信息：优先结构化结果行；缺失/损坏再回落日志正则（双保险）。
+    # 「本次失败」必须参与解析（逐篇提取失败不入库，残留计数看不见它）。
+    stdout_text = "\n".join(stdout_lines)
+    stats = _stats_from_result(_parse_result_line(stdout_text))
+    if stats is None:
+        stats = _parse_extractor_stats(stdout_text)
+    return stats
+
+
+def _log_idb_lines(lines) -> None:
+    """IDB 进程内输出与 AX 子进程输出同等待遇：逐行落日志，TTY 下回显。"""
+    tty = sys.stdout.isatty()
+    for line in lines:
+        log(f"  {line}", print_too=False)
+        if tty:
+            print(f"  {line}", flush=True)
+
+
+def update_knowledge_base(kb_name: str, dry_run: bool = False) -> dict:
+    """
+    更新单个知识库：IndexedDB 快速提取优先，必要时回落 AX 提取器。
+
+    - IDB 命中（缓存可用且本进程启动以来刷新过）：读盘入库即完成，不启 AX 子进程；
+    - 缓存不可用 / 未刷新 / IDB 异常：回落 AX 完整模式（行为不劣于改造前）；
+    - 缓存最新条目全为新文且列表未取完：IDB 已落库的保留，再回落 AX 补扫更早
+      条目（--stop-on-known + --known-before，见 ima_ax_extractor.extract_articles）。
+
+    返回统计信息: {new, skipped, failed}
+    """
+    log(f"\n{'='*50}")
+    log(f"开始更新知识库: {kb_name}")
+    log(f"{'='*50}")
+
+    # 激活 IMA 并确保就绪
+    activate_ima()
+
+    if not dry_run:
+        # 导航到目标库本身即触发 IMA 重拉列表并重写 IndexedDB 缓存（快速路径的数据源）
+        if not ensure_ima_ready(kb_name, timeout=60):
+            log(f"⚠️  无法确认在 {kb_name} 知识库，跳过")
+            return {"new": 0, "skipped": 0, "failed": 1}
+        log(f"✅ 确认在 {kb_name} 知识库")
+
+    # ① IDB 快速路径（进程内读盘，零 UI 交互、零子进程）
+    #    known_before 取在 IDB 入库**之前**：补扫的停止判定只认此刻之前已入库的标题，
+    #    否则 IDB 刚写入的行会让补扫在第 1 页就「遇到已入库」而截停。
+    #    干跑不导航：没有「应已刷新」的前提，只读盘报告（缓存新旧见日志的更新时间）。
+    known_before = _utc_timestamp()
+    if dry_run:
+        idb, idb_lines = _run_idb(kb_name, True, None, 0.0)
+        _log_idb_lines(idb_lines)
+    else:
+        idb = _idb_with_refresh(kb_name)
+
+    if dry_run:
+        if idb is None or idb.source == "ax":
+            log("[DRY RUN] IDB 缓存不可用，实跑将回落 AX 提取器")
+            return {"new": 0, "skipped": 0, "failed": 0}
+        log(f"[DRY RUN] IDB 缓存命中，将新增 {idb.new} 篇（未写库）")
+        return {"new": idb.new, "skipped": idb.skipped, "failed": 0}
+
+    if idb is not None and idb.source == "idb":
+        log(f"  本次新增: {idb.new} 篇")
+        log(f"  本次跳过: {idb.skipped} 篇")
+        log(f"  本次失败: {idb.failed} 篇")
+        if not idb.fallback_needed:
+            log(f"✅ {kb_name} 更新完成: 新增 {idb.new}, 跳过 {idb.skipped}")
+            if idb.failed:
+                log(f"⚠️  {kb_name} 有 {idb.failed} 篇提取失败（未入库），"
+                    f"计入知识库处理失败以触发 17:10 补扫")
+            return {"new": idb.new, "skipped": idb.skipped, "failed": idb.failed}
+        log(f"↩️  缓存最新条目全为新文且列表未取完（单次积压超过缓存窗口）："
+            f"已落库 {idb.new} 篇，回落 AX 提取器补扫更早条目")
+        extra_args = ["--stop-on-known", "--known-before", known_before]
+    else:
+        log("↩️  回落 AX 提取器（完整模式）")
+        extra_args = []
+
+    # ② AX 提取器（回落 / 补扫）；本轮已判定滚动能力缺失时直接跳过——
+    # 授权/驱动级缺失对所有库同等成立，逐库重试只是重复自愈风暴
+    global _AX_SCROLL_CAPABILITY_DEAD
+    idb_hit = idb is not None and idb.source == "idb"
+    if _AX_SCROLL_CAPABILITY_DEAD:
+        log(f"⏭️  本轮 AX 滚动能力已判缺失，{kb_name} 跳过 AX 提取器"
+            "（17:10 门控与下轮照常重试）")
+        return {"new": idb.new if idb_hit else 0,
+                "skipped": idb.skipped if idb_hit else 0, "failed": 1}
+    stats = _run_ax_extractor(kb_name, extra_args)
+    if stats and stats.get("abort_reason") == "scroll_capability":
+        _AX_SCROLL_CAPABILITY_DEAD = True
+        log("🛑 AX 滚动能力缺失（screenshot_context_missing 连败且自愈无效），"
+            "本轮其余知识库不再尝试 AX 提取器")
+    # IDB 已落库的条目是真的，照常计入；AX 失败则计知识库失败（触发 17:10 补扫）
+    base_new = idb.new if idb_hit else 0
+    base_skipped = idb.skipped if idb_hit else 0
+    if stats is None:
+        return {"new": base_new, "skipped": base_skipped, "failed": 1}
+
+    new_count = base_new + stats["new"]
+    skipped_count = base_skipped + stats["skipped"]
     extract_failed = stats["failed"]
 
     log(f"✅ {kb_name} 更新完成: 新增 {new_count}, 跳过 {skipped_count}")
@@ -1360,8 +1557,9 @@ def main():
         log(f"\n{'='*60}")
         log(f"增量更新完成")
         log(f"{'='*60}")
-        log(f"总计新增: {total_new} 篇")
-        log(f"总计跳过: {total_skipped} 篇")
+        # 干跑的数字是「按当前 IDB 缓存将会新增」的预测（未写库），措辞上说清楚
+        log(f"总计{'将' if args.dry_run else ''}新增: {total_new} 篇")
+        log(f"总计{'将' if args.dry_run else ''}跳过: {total_skipped} 篇")
         log(f"保存到 Obsidian: {total_saved} 篇")
         log(f"保存失败: {total_failed} 篇")
         if save_cooldown_skips:

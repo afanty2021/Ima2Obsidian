@@ -210,6 +210,21 @@ class TestMainEntryGuardCallsRealMain:
         assert calls == [("AI", True), ("Invest", True)]
 
 
+def _idb_unavailable(monkeypatch):
+    """声明「IDB 缓存不可用」，逼 update_knowledge_base 走 AX 子进程路径。
+
+    调度接入 IDB 后 AX 成了回落路径；这些用例测的正是 AX 子进程的失败分支，须
+    显式桩掉 ima_idb_extractor.run——否则会真跑 run()（隔离目录下等满刷新超时
+    才回落），既慢又让用例含义依赖「空目录恰好等于不可用」。
+    """
+    import ima_idb_extractor
+    import ima_incremental_update as inc
+    monkeypatch.setattr(ima_idb_extractor, "run", lambda *_a, **_k: ima_idb_extractor.ExtractResult(
+        source="ax", fallback_needed=True))
+    # 缓存不可用时调度侧会先主动再导航一次触发刷新；这些用例不测导航
+    monkeypatch.setattr(inc, "navigate_to_kb", lambda *_a, **_k: True)
+
+
 def _schema_exists(db_path):
     """确认 articles 表已建"""
     conn = sqlite3.connect(db_path)
@@ -235,6 +250,7 @@ class TestExtractorFailureHandling:
         """真实 extractor 行为：守卫通过必打 '✅ URL 规范化自检通过'，之后若
         daemon 挂/AX<100 也会 exit 1。绝不能因此跳过剩余 KB。"""
         init_database()
+        _idb_unavailable(monkeypatch)
 
         # 流式改造后走 Popen（stdout 逐行读）：模拟 exit 1 的提取器输出
         fake_proc = MagicMock()
@@ -266,21 +282,22 @@ class TestExtractorStreamingBranches:
     """流式改造（Popen + threading.Timer 预算）的异常分支"""
 
     @contextlib.contextmanager
-    def _flow_patches(self):
+    def _flow_patches(self, monkeypatch):
+        _idb_unavailable(monkeypatch)
         with patch("ima_incremental_update.activate_ima"), \
              patch("ima_incremental_update.ensure_ima_ready", return_value=True), \
              patch("ima_incremental_update.get_ima_main_window",
                    return_value={"pid": 1, "window_id": 1, "bounds": {}}):
             yield
 
-    def test_budget_kill_returncode_minus9_counts_failed(self, temp_db):
+    def test_budget_kill_returncode_minus9_counts_failed(self, temp_db, monkeypatch):
         """3600s 预算强杀（SIGKILL → returncode=-9）→ 计知识库失败，不抛异常"""
         init_database()
         fake_proc = MagicMock()
         fake_proc.stdout = iter(["✅ URL 规范化自检通过", "  识别到 5 篇文章"])
         fake_proc.returncode = -9
 
-        with self._flow_patches(), \
+        with self._flow_patches(monkeypatch), \
              patch("ima_incremental_update.subprocess.Popen", return_value=fake_proc), \
              patch("ima_incremental_update.threading.Timer") as fake_timer:
             stats = update_knowledge_base("AI", dry_run=False)
@@ -293,10 +310,10 @@ class TestExtractorStreamingBranches:
         assert "已强制终止" in ima_incremental_update.LOG_FILE.read_text(
             encoding="utf-8")
 
-    def test_popen_spawn_failure_counts_failed(self, temp_db):
+    def test_popen_spawn_failure_counts_failed(self, temp_db, monkeypatch):
         """Popen 启动失败（如 python 缺失）→ 计知识库失败，不抛异常"""
         init_database()
-        with self._flow_patches(), \
+        with self._flow_patches(monkeypatch), \
              patch("ima_incremental_update.subprocess.Popen",
                    side_effect=OSError("spawn failed")):
             stats = update_knowledge_base("AI", dry_run=False)

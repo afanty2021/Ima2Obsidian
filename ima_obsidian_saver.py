@@ -224,6 +224,47 @@ def extract_date_from_content(text: str) -> Optional[str]:
     return None
 
 
+_YYMMDD_RE = re.compile(r"\d{6}")
+
+
+def _valid_yymmdd(value) -> Optional[str]:
+    """DB published_date 的格式闸：合法 6 位 YYMMDD（且为真实日历日）原样返回，否则 None。
+
+    published_date 列无 CHECK 约束，历史数据/外部写入可能带脏值；脏值既不能拼进
+    文件名（"not-a-date 标题.md"）也不该当日期保留，统一在此过滤。
+    """
+    if not isinstance(value, str) or not _YYMMDD_RE.fullmatch(value):
+        return None
+    try:
+        datetime.strptime(value, "%y%m%d")
+    except ValueError:
+        return None
+    return value
+
+
+def published_date_for_mark(date_str: Optional[str], article: dict) -> Optional[str]:
+    """main() 调 mark_saved 前的落库日期裁决，保证「今日兜底值不覆盖 DB 真实日期」。
+
+    save_one_article 的 (status, date_str) 二元组不携带「date_str 是否为兜底值」；
+    而 mark_saved 是 COALESCE(?, published_date)——新值优先。页面与文件内容都取不到
+    日期时 date_str == 今日，直接落库会覆盖 IDB 提取阶段写入的真实发布日期
+    （优先级：页面真日期 > DB 日期 > 今日）。故：
+      - date_str 为空 → None（保留 DB，与失败路径语义一致）；
+      - date_str 非今日 → 真实日期（页面/内容），原样透传；
+      - date_str == 今日 且 DB 有另一个合法日期 → 视为兜底值，返回 None 保留 DB；
+      - 其余（DB 空 / DB 同为今日 / DB 脏值）→ 透传今日（现状：兜底值照写）。
+
+    已知取舍：文章确在今日发布而 DB 另有日期时按「兜底」处理保留 DB 值——两者
+    同源于微信发布时间，冲突仅见于解析异常，损失可忽略。
+    """
+    if not date_str:
+        return None
+    db_date = _valid_yymmdd((article or {}).get("published_date"))
+    if date_str == datetime.now().strftime("%y%m%d") and db_date and db_date != date_str:
+        return None
+    return date_str
+
+
 def sanitize_filename(title: str) -> str:
     """清理文件名中的非法字符，并按字节截断以遵守 macOS 255 字节限制"""
     title = title or ""  # None 安全：re.sub 对 None 抛 TypeError（调用方未必都守卫）
@@ -254,7 +295,7 @@ def get_unsaved_articles(limit: int, kb: str = None):
         if kb:
             # 按知识库过滤，避免把其他 KB 的文章存进 --des 指定的文件夹
             c.execute("""
-                SELECT id, url, title, knowledge_base
+                SELECT id, url, title, knowledge_base, published_date
                 FROM articles
                 WHERE (obsidian_saved = 0 OR obsidian_saved IS NULL)
                   AND status = 'success'
@@ -265,7 +306,7 @@ def get_unsaved_articles(limit: int, kb: str = None):
             """, (kb, limit))
         else:
             c.execute("""
-                SELECT id, url, title, knowledge_base
+                SELECT id, url, title, knowledge_base, published_date
                 FROM articles
                 WHERE (obsidian_saved = 0 OR obsidian_saved IS NULL)
                   AND status = 'success'
@@ -274,7 +315,10 @@ def get_unsaved_articles(limit: int, kb: str = None):
                 LIMIT ?
             """, (limit,))
         rows = c.fetchall()
-    return [{"id": r[0], "url": r[1], "title": r[2], "kb": r[3]} for r in rows]
+    # published_date：提取阶段（IDB 缓存）可能已写入，供 save_one_article 页面日期
+    # 落空时兜底命名（页面真日期 > DB 日期 > 今日）
+    return [{"id": r[0], "url": r[1], "title": r[2], "kb": r[3], "published_date": r[4]}
+            for r in rows]
 
 
 def mark_saved(article_id: int, published_date: str = None):
@@ -1716,8 +1760,9 @@ def save_one_article(
 
     # 1. 命名兜底日期——不再 requests 预取：微信精简页对四种正则必失配（旧日志每篇
     #    「未匹配到发布日期正则」都是这次白付的 HTTP，网络抖动还会触发指数退避）。
-    #    真实日期由打开页面后的 snapshot.publish_time 与文件内容 *YYYY年M月D日* 双级覆盖；
-    #    全部失败仍回落今日（与旧行为一致）。dry-run 预览仍走 extract_publish_date。
+    #    真实日期逐级覆盖：页面 snapshot.publish_time > DB 日期（IDB 提取缓存）> 今日；
+    #    重命名阶段从文件内容 *YYYY年M月D日* 取到的日期仍最高优先（find_and_rename）。
+    #    全部落空仍回落今日（与旧行为一致）。dry-run 预览仍走 extract_publish_date。
     date_str = datetime.now().strftime("%y%m%d")
     print(f"  提取日期...")
     print(f"    命名兜底日期: {date_str}（真实发布日期待页面/内容覆盖）")
@@ -1801,19 +1846,26 @@ def save_one_article(
 
     # 2.6 发布日期（同一快照内读 #publish_time，免单独 osascript 往返）。
     #     冷启动渲染慢时快照可能取到空 publish_time——短等后经 extract_publish_date_js
-    #     兜底重读一次；两级都落空必须显式告警，否则文件以今日命名且无任何信号。
+    #     兜底重读一次；再落空用 DB 日期（IDB 提取阶段写入）；三级都落空必须显式告警，
+    #     否则文件以今日命名且无任何信号。
     js_date = extract_date_from_snapshot(snap)
     date_source = "publish_time"
     if js_date is None and "Chrome" in browser_app:
         time.sleep(WAIT_PUBLISH_TIME_RETRY)
         js_date = extract_publish_date_js(browser_app)
         date_source = "publish_time 重试"
+    #     三级优先（用户确认）：页面真日期 > DB 日期（IDB 提取缓存）> 今日。
     if js_date:
         date_str = js_date
         print(f"    发布日期({date_source}): {date_str}")
     else:
-        print("    ⚠️ 真实发布日期未取到（快照与 JS 兜底皆空），先按今日命名兜底；"
-              "文件内容含 *YYYY年M月D日* 时重命名阶段仍会覆盖")
+        db_date = _valid_yymmdd(article.get("published_date"))
+        if db_date:
+            date_str = db_date
+            print(f"    发布日期(DB 提取缓存): {date_str}")
+        else:
+            print("    ⚠️ 真实发布日期未取到（快照与 JS 兜底皆空），先按今日命名兜底；"
+                  "文件内容含 *YYYY年M月D日* 时重命名阶段仍会覆盖")
 
     # 3. 触发 Web Clipper
     activate_browser(browser_app)
@@ -2082,7 +2134,8 @@ def main():
             human_verify_window=HUMAN_VERIFY_WINDOW if args.human_in_loop else 0.0,)
             if status == "saved":
                 if not args.dry_run:
-                    mark_saved(article["id"], published_date=date_str)
+                    # 今日兜底值不得覆盖 DB 里提取阶段写入的真实日期（见 published_date_for_mark）
+                    mark_saved(article["id"], published_date=published_date_for_mark(date_str, article))
                 saved_count += 1
                 print(f"    ✅ 完成")
                 breaker.record_success()

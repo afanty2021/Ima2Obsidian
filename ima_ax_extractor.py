@@ -19,6 +19,7 @@ import os
 import re
 import sqlite3
 from contextlib import closing
+from datetime import datetime
 import subprocess
 import sys
 import time
@@ -35,6 +36,7 @@ from ima_common import (
     ima_is_frontmost,
     remember_window_elements, element_token_for, driver_error_code,
     rotate_cua_session,
+    normalize_url, RESULT_PREFIX,
 )
 
 # ==================== 配置 ====================
@@ -182,96 +184,6 @@ _LIGHT_REVIVE_RUNGS = [_light_rung_r0]
 
 # ==================== URL 规范化 ====================
 
-def normalize_url(url: str) -> str:
-    """
-    规范化 URL，去除不影响文章内容的动态参数。
-
-    保证以下性质：
-      - 幂等：反复应用得到相同结果
-      - 顺序无关：长格式核心参数 (__biz/mid/idx/sn) 任意顺序都规范化到同一结果
-      - 无碰撞：不把两条不同 URL 折叠到同一规范形式
-
-    主要处理平台：
-      - 微信短格式 (/s/ARTICLE_ID)：去除全部 ? 参数和 # 锚点
-      - 微信长格式 (/s?__biz=...&mid=...&idx=...&sn=...)：仅保留四个核心参数并排序
-      - 知乎：去除全部动态参数
-      - 通用：去除追踪参数（utm_*, ref, source, from, scene, _t, ...），保留其余并排序
-
-    已知限制（不在本层修复）：
-      微信短格式 /s/ID 与长格式 /s?__biz=..&mid=.. 指向同一篇文章时，
-      在不发起网络请求的前提下无法判定等价。跨形式去重需要在 saver/extractor
-      层通过 URL 解析回调或额外索引列处理。
-
-    Args:
-        url: 原始 URL
-
-    Returns:
-        规范化后的 URL；空输入原样返回
-    """
-    if not url:
-        return url
-
-    # 先去除 #fragment（如微信 #rd），保证所有后续分支不必重复处理
-    url = url.split('#', 1)[0]
-
-    # hostname 精确匹配（与 save_article 白名单一致，review PR#12 #2：
-    # 子串匹配会让含 mp.weixin.qq.com 的非微信 URL 误入微信规范化分支）
-    if urlparse(url).hostname == 'mp.weixin.qq.com':
-        # 短格式: /s/ARTICLE_ID — 去除所有查询参数
-        if '/s/' in url:
-            return url.split('?', 1)[0]
-
-        # 长格式: /s?__biz=...&mid=...&idx=...&sn=...（核心参数按固定顺序规范）
-        if '?' in url:
-            base, params = url.split('?', 1)
-            param_list = params.split('&')
-            # 按 (__biz, mid, idx, sn) 固定顺序排列核心参数；
-            # 任意输入顺序都映射到同一规范形式（顺序无关性）
-            core_order = ('__biz', 'mid', 'idx', 'sn')
-            core_params = []
-            for key in core_order:
-                for p in param_list:
-                    if p.split('=', 1)[0] == key:
-                        core_params.append(p)
-                        break
-            if core_params:
-                return f"{base}?{'&'.join(core_params)}"
-            # 无核心参数：fall through 到通用处理，避免不同 URL 折叠到 bare base
-            # （例如 /s?scene=1 与 /s?scene=2 不应都折叠成 /s）
-
-    # 知乎：去除所有动态参数
-    if 'zhihu.com' in url:
-        return url.split('?', 1)[0]
-
-    # 通用（含上面 fall-through 的微信长格式无核心参数情形）：
-    # 去除追踪参数，保留内容参数。两类匹配：
-    #   (1) 前缀匹配：仅 'utm_'（行业标准追踪前缀，无歧义）
-    #   (2) 精确匹配：'ref'/'source' 等单字追踪参数必须精确匹配，
-    #       不能 startswith——否则会误剥 'ref_id'/'source_id' 等内容参数，
-    #       导致不同内容的 URL 折叠到同一规范形式 → UNIQUE 约束触发误判重复 → 漏存。
-    if '?' in url:
-        base, params = url.split('?', 1)
-        param_list = params.split('&')
-        # 仅 'utm_' 用前缀匹配（无歧义）；其余单字追踪参数用精确匹配
-        TRACKING_EXACT = {
-            'ref', 'ref_src', 'ref_url',  # 不剥 'ref_id'（内容参数）
-            'source', 'from', 'scene', 'sessionid',
-            'share', 'clicktime', '_t', 'timestamp',
-        }
-        kept = []
-        for param in param_list:
-            key = param.split('=', 1)[0]
-            if key.startswith('utm_'):
-                continue
-            if key in TRACKING_EXACT:
-                continue
-            kept.append(param)
-        kept.sort()
-        return f"{base}?{'&'.join(kept)}" if kept else base
-
-    return url
-
-
 # ==================== 数据库 ====================
 
 def _is_wechat_url(url: str) -> bool:
@@ -289,7 +201,8 @@ def url_exists(url: str) -> bool:
         return c.fetchone() is not None
 
 
-def save_article(url: str, title: str, kb: str) -> bool:
+def save_article(url: str, title: str, kb: str,
+                 published_date: Optional[str] = None) -> bool:
     # 白名单：只接受微信公众号文章（hostname 精确匹配 mp.weixin.qq.com）。
     # 排除 IMA 界面公告等非文章卡片被误识别（如"copilot 功能上线"→ github.com）。
     # 用 hostname 精确匹配而非子串（review PR#12 #5：子串可被
@@ -303,10 +216,13 @@ def save_article(url: str, title: str, kb: str) -> bool:
         # closing 保证异常路径也关闭连接（避免长提取任务里 fd 泄漏）
         with closing(sqlite3.connect(DB_FILE)) as conn:
             c = conn.cursor()
+            # published_date（YYMMDD）：AX 路径读不到发布时间，恒为 None；IDB 快速
+            # 提取器（ima_idb_extractor）同口径入库时可带值。已存在的行不被覆盖
             c.execute("""
-                INSERT OR IGNORE INTO articles (url, title, knowledge_base, status)
-                VALUES (?, ?, ?, 'success')
-            """, (normalized_url, title, kb))
+                INSERT OR IGNORE INTO articles
+                    (url, title, knowledge_base, status, published_date)
+                VALUES (?, ?, ?, 'success', ?)
+            """, (normalized_url, title, kb, published_date))
             conn.commit()
         return True
     except Exception as e:
@@ -341,6 +257,8 @@ def run_cua_call(tool: str, params: Dict, timeout: int = 30) -> Optional[Dict]:
     历史问题：旧实现把空输出当作"无返回"返回 None，导致 click_element 在
     cua-driver 静默成功时误判失败，触发不必要的 AX Tree re-fetch。
     """
+    global _LAST_DRIVER_ERROR_CODE
+    _LAST_DRIVER_ERROR_CODE = None
     try:
         output = cua_call(tool, params, timeout=timeout)
     except (RuntimeError, subprocess.TimeoutExpired) as e:
@@ -349,6 +267,9 @@ def run_cua_call(tool: str, params: Dict, timeout: int = 30) -> Optional[Dict]:
         # 形状并存（顶层 code / refusal.code），统一走 ima_common 解析；
         # 解析不到码时打印原文截断——stdout 是唯一诊断载体（max 评审 #2）
         code = driver_error_code(e)
+        # 码另存模块级：run_cua_call 内部吞异常返回 None，x/y 兜底滚动等
+        # 调用方拿不到 e——滚动能力熔断（见 _SCROLL_CAP_STREAK）凭它判签名
+        _LAST_DRIVER_ERROR_CODE = code or None
         raw = (getattr(e, "stdout", None) or "").strip()
         suffix = f" [{code}]" if code else (f" [raw: {raw[:120]}]" if raw else "")
         print(f"  ⚠️  cua-driver call {tool} 失败{suffix}: {e}")
@@ -396,6 +317,31 @@ _SCROLL_LOCAL_COORDS: dict = {}
 # 不得单凭 index 复用）
 _SCROLL_AREA: dict = {}
 
+# 滚动能力缺失签名与快速熔断（2026-12-04）：0.31 纯树模式（include_screenshot:
+# False 去屏幕录制依赖）下，x/y 坐标兜底滚动永远建不了 screenshot context，
+# 连败恒为 screenshot_context_missing。这是授权/驱动级缺失，重启自愈治不了
+# （本机实测 10-22 起 scroll 全灭，12-04 一轮 5 连重启 8 分钟仅得缓存窗口内
+# 6 篇——那些条目 IDB 本可覆盖）。同签名连败跨自愈仍在 → 快速优雅中止，
+# 不再烧重启风暴。熔断条件刻意保守（见页循环）：阈值 ≈ 两轮完整 burst，
+# 且至少已自愈重启 1 次（证明重启无效），其余情形维持既有 wedge 路径。
+SCROLL_CAPABILITY_LOSS_CODE = "screenshot_context_missing"
+_SCROLL_CAP_ABORT_STREAK = 20
+_SCROLL_CAP_STREAK = 0    # 连续同签名滚动失败计数（滚动成功或换签名即清零）
+# run_cua_call 最近一次失败的结构化错误码（其内部吞异常，码须另存供回读）
+_LAST_DRIVER_ERROR_CODE: Optional[str] = None
+
+
+def _note_scroll_fail(driver_code: Optional[str]) -> None:
+    """记录一次滚动失败：能力签名连败 +1，其余失败（或换签名）清零。"""
+    global _SCROLL_CAP_STREAK
+    _SCROLL_CAP_STREAK = (_SCROLL_CAP_STREAK + 1
+                          if driver_code == SCROLL_CAPABILITY_LOSS_CODE else 0)
+
+
+def _note_scroll_ok() -> None:
+    global _SCROLL_CAP_STREAK
+    _SCROLL_CAP_STREAK = 0
+
 
 def _scroll_local_coords(window_id: int) -> dict:
     """取定向滚轮的窗口局部坐标：宽度中点、y≈45%（列表区，避开左侧 KB 侧边栏）。"""
@@ -440,6 +386,7 @@ def scroll_down(pid: int, window_id: int, amount: int = 3):
                     element_index=idx, element_token=tok,
                     extra={"direction": "down", "amount": amount},
                 )
+                _note_scroll_ok()
                 return True
             except (RuntimeError, subprocess.TimeoutExpired) as e:
                 print(f"  ⚠️  cua-driver token scroll 失败: {e}")
@@ -447,6 +394,7 @@ def scroll_down(pid: int, window_id: int, amount: int = 3):
                 # 不自清，缓存比对恒通过 → 本页 10 连发全败且零重读，
                 # 静默卡到下一页顶（max 评审 #3）。pop 后下轮重读自愈
                 _SCROLL_AREA.pop((pid, window_id), None)
+                _note_scroll_fail(driver_error_code(e) or None)
                 return False
 
     state = get_window_state(pid, window_id)  # 读即注册，token 与快照同步
@@ -471,10 +419,12 @@ def scroll_down(pid: int, window_id: int, amount: int = 3):
                 element_token=el.get("element_token"),
                 extra={"direction": "down", "amount": amount},
             )
+            _note_scroll_ok()
             return True
         except (RuntimeError, subprocess.TimeoutExpired) as e:
             print(f"  ⚠️  cua-driver token scroll 失败: {e}")
             _SCROLL_AREA.pop((pid, window_id), None)  # 同上：失败不作废会卡死本页
+            _note_scroll_fail(driver_error_code(e) or None)
             return False
 
     # 兜底：0.8 时代的窗口坐标路径（0.31 纯树模式下会失败，仅打印）
@@ -486,7 +436,12 @@ def scroll_down(pid: int, window_id: int, amount: int = 3):
         "amount": amount,
         **coords,
     })
-    return result is not None
+    if result is None:
+        # 签名取 run_cua_call 另存的错误码（其内部吞异常，e 拿不到）
+        _note_scroll_fail(_LAST_DRIVER_ERROR_CODE)
+        return False
+    _note_scroll_ok()
+    return True
 
 
 # ==================== AppleScript ====================
@@ -875,18 +830,55 @@ def _verify_kb_or_exit(kb_name: str) -> None:
     print(f"⚠️  无法从窗口标题确认在 '{kb_name}' 知识库，继续尝试提取...")
 
 
-def _load_db_titles_norm() -> set:
+def _validate_known_before(value: Optional[str]) -> Optional[str]:
+    """校验 --known-before：UTC 'YYYY-MM-DD HH:MM:SS'，须与 SQLite CURRENT_TIMESTAMP
+    逐字符同格式（停止判定靠字符串比较，'2026-12-4 9:00:00' 这类能被 strptime 接受
+    但比较会出错的形式一律拒绝）。None 原样返回；非法格式抛 ValueError。"""
+    if value is None:
+        return None
+    try:
+        parsed = datetime.strptime(value, "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        raise ValueError(value) from None
+    if parsed.strftime("%Y-%m-%d %H:%M:%S") != value:
+        raise ValueError(value)
+    return value
+
+
+def _load_db_titles_norm(before: Optional[str] = None) -> set:
     """全部文章标题的归一化集合（页级标题预检用）。
 
-    跨库包含：URL 唯一约束下，任一库已提取即视为已知（跨库重复是独立已知限制）。"""
+    跨库包含：URL 唯一约束下，任一库已提取即视为已知（跨库重复是独立已知限制）。
+
+    before：只取 extracted_at 早于该时刻的行（UTC 'YYYY-MM-DD HH:MM:SS'，与 SQLite
+    CURRENT_TIMESTAMP 同格式，直接字符串比较）——补扫停止判定用它把「已入库」收窄为
+    「此前已入库」，排除本轮 IDB 刚写入的条目。extracted_at 为 NULL 的历史行按
+    「此前已入库」计。
+    """
     with closing(sqlite3.connect(DB_FILE)) as conn:
-        return {
-            normalize_title_for_compare(t)
-            for (t,) in conn.execute("SELECT title FROM articles WHERE title IS NOT NULL")
-        }
+        if before is None:
+            rows = conn.execute("SELECT title FROM articles WHERE title IS NOT NULL")
+        else:
+            rows = conn.execute(
+                "SELECT title FROM articles WHERE title IS NOT NULL"
+                " AND COALESCE(extracted_at, '') < ?", (before,))
+        return {normalize_title_for_compare(t) for (t,) in rows}
 
 
-async def extract_articles(pid: int, window_id: int, kb_name: str = "AI"):
+async def extract_articles(pid: int, window_id: int, kb_name: str = "AI",
+                           stop_on_known: bool = False,
+                           known_before: Optional[str] = None) -> Dict:
+    """走库提取，返回统计 dict（new/skipped/failed/deleted/aborted/scroll_failures）。
+
+    stop_on_known：IDB 回落补扫专用——往下扫到「本页标题全在库」即停（不等默认的
+    「连续两页全已知」确认）。自愈宽限期内不触发（否则重启后重走已处理页会立刻
+    截停续走）。默认 False，行为不变。
+
+    known_before：补扫时 IDB 已把缓存 50 条落库，那几页此刻都是「已入库」——按标题
+    全在库就停会在第 1 页截停、补扫空转。给定该时刻（IDB 入库前的 UTC
+    'YYYY-MM-DD HH:MM:SS'）后，停止判定只认 **此前**已入库的标题：整页都是本轮
+    刚写入的条目 → 只滚动不点击继续向下；整页均为此前已入库（或已标记拦截页）→ 停。
+    """
     print("\n" + "=" * 60)
     print(f"开始批量提取（{kb_name} 知识库）")
     print("=" * 60)
@@ -894,6 +886,20 @@ async def extract_articles(pid: int, window_id: int, kb_name: str = "AI"):
     total_new = 0
     total_skipped = 0
     total_failed = 0
+    # 「中止本库提取」标志：与同名日志锚点由 _abort() 一处写入，保证二者恒同步
+    # （增量更新侧据锚点抬 failed 以武装 17:10 补扫，结构化结果用本标志）
+    aborted = False
+    # 中止根因（可选）：调度侧据「scroll_capability」做本轮 run 级熔断
+    # （其余库跳过 AX 子进程）；常规脱落中止不带 reason
+    abort_reason: Optional[str] = None
+
+    def _abort(message: str, reason: Optional[str] = None) -> None:
+        nonlocal aborted, abort_reason
+        aborted = True
+        if reason:
+            abort_reason = reason
+        print(message)
+
     consecutive_seen = 0
     # 上一篇通过幻影校验的文章 URL：launchd 下标题校验不可用时的幻影判定基线
     prev_verified_url: Optional[str] = None
@@ -905,6 +911,9 @@ async def extract_articles(pid: int, window_id: int, kb_name: str = "AI"):
         print(f"  ⚠️  已关闭 {leftover} 个残留文章标签页")
 
     db_titles = _load_db_titles_norm()
+    # 补扫停止判定的「此前已入库」标题集（见 extract_articles docstring 的 known_before）
+    pre_existing_titles = (_load_db_titles_norm(before=known_before)
+                           if (stop_on_known and known_before) else db_titles)
     # 连续「整页标题均在库」的页数：达到 2 判定列表走完（见页级标题预检注释）
     confirmed_known_pages = 0
     # 连续「有候选但零新增」的走查页数：达到 MAX_ZERO_NEW_WALK_PAGES 判定标题
@@ -916,6 +925,8 @@ async def extract_articles(pid: int, window_id: int, kb_name: str = "AI"):
     dead_titles = load_dead_titles()
     total_deleted = 0
     total_scroll_failures = 0  # 滚动失败次数（翻页能力受损的可见信号）
+    global _SCROLL_CAP_STREAK
+    _SCROLL_CAP_STREAK = 0     # 连败计数本轮从零起（模块级，跨轮残留会误熔断）
 
     # AX 脱落自愈：重启 ima + 重新导航到目标库（navigate_to_kb 在增量更新模块，
     # 惰性导入保持提取器可独立 CLI 运行、不背增量更新的模块级依赖）。
@@ -1092,7 +1103,7 @@ async def extract_articles(pid: int, window_id: int, kb_name: str = "AI"):
         nonlocal pid, window_id
         nw = get_ima_main_window()
         if not nw:
-            print("  ❌ 自愈后未找到 IMA 窗口，中止本库提取")
+            _abort("  ❌ 自愈后未找到 IMA 窗口，中止本库提取")
             return False
         pid, window_id = nw["pid"], nw["window_id"]
         return True
@@ -1125,8 +1136,8 @@ async def extract_articles(pid: int, window_id: int, kb_name: str = "AI"):
                 if not _heal_and_refresh():
                     break
                 continue
-            print("  ❌ IMA AX 树为空（0 元素，原位脱落）且自愈无效，中止本库提取"
-                  "（已提取文章照常进入保存阶段）")
+            _abort("  ❌ IMA AX 树为空（0 元素，原位脱落）且自愈无效，中止本库提取"
+                   "（已提取文章照常进入保存阶段）")
             break
         if elem_count < 100:
             print(f"  ⚠️  元素数过少 ({elem_count})，可能窗口不在当前 Space")
@@ -1144,8 +1155,8 @@ async def extract_articles(pid: int, window_id: int, kb_name: str = "AI"):
                     if not _heal_and_refresh():
                         break
                     continue
-                print("  ❌ IMA AX 树已脱落且自愈无效，中止本库提取"
-                      "（已提取文章照常进入保存阶段；根治见 ima NSAppSleepDisabled）")
+                _abort("  ❌ IMA AX 树已脱落且自愈无效，中止本库提取"
+                       "（已提取文章照常进入保存阶段；根治见 ima NSAppSleepDisabled）")
                 break
 
         # 解析文章列表
@@ -1159,7 +1170,7 @@ async def extract_articles(pid: int, window_id: int, kb_name: str = "AI"):
         # KB 漂移守卫：窗口已离开目标知识库（如误点侧边栏/重启后停在别的库）
         # 时立即中止——防止把别的库的文章张冠李戴入库（2026-09-17 实证 15 篇）
         if _kb_visible_in_any_window(kb_name) is False:
-            print(f"  ❌ IMA 窗口已离开 '{kb_name}' 知识库，中止本库提取（防跨库污染）")
+            _abort(f"  ❌ IMA 窗口已离开 '{kb_name}' 知识库，中止本库提取（防跨库污染）")
             break
 
         # 页级标题预检：本页标题与 DB 比对，全部命中则不点击任何卡片。
@@ -1168,15 +1179,25 @@ async def extract_articles(pid: int, window_id: int, kb_name: str = "AI"):
         # 标题匹配只用于"是否存在未知候选"的页级决策，skip/新增仍以 URL 为准。
         # 注意：预检只能看到可视区卡片——全已知页不立即停止，而是滚动一页确认
         # 折叠线以下；连续两页全已知才判定列表走完（scroll 需真实推进）。
+        page_norm = [normalize_title_for_compare(a["title"]) for a in articles]
         unknown_titles = [
-            a["title"] for a in articles
-            if normalize_title_for_compare(a["title"]) not in db_titles
-            and normalize_title_for_compare(a["title"]) not in dead_titles
+            a["title"] for a, t in zip(articles, page_norm)
+            if t not in db_titles and t not in dead_titles
         ]
         if not unknown_titles:
             if heal_resume_grace > 0:
                 # 自愈宽限：重走 DB 已知页不算「列表走完」，穿过已处理区再恢复计数
                 confirmed_known_pages = 0
+            elif stop_on_known and all(t in pre_existing_titles or t in dead_titles
+                                       for t in page_norm):
+                # 补扫模式（IDB 回落专用）：整页标题均**此前**已入库——已越过「上次
+                # 提取位置」，无需再滚动确认第二页
+                print("  补扫模式：本页所有标题均已在库，停止补扫")
+                break
+            elif stop_on_known:
+                # 整页在库但含本轮 IDB 刚写入的条目：尚未走到上次提取位置，不点击、
+                # 只滚动继续向下（下方走滚动路径）
+                print("  补扫模式：本页均已入库（含本轮 IDB 刚写入的条目），继续向下补扫…")
             else:
                 confirmed_known_pages += 1
                 if confirmed_known_pages >= 2:
@@ -1270,8 +1291,8 @@ async def extract_articles(pid: int, window_id: int, kb_name: str = "AI"):
                                 # 自愈被拒（预算耗尽/重启失败）＝ ima 已死且不可恢复，
                                 # 本页剩余卡只在死树上空转（每卡磨 50-90s，2026-09-18 实证）。
                                 # 与页首被拒同语义：立即中止本库，不磨完剩余卡
-                                print("    ❌ IMA AX 树已脱落（仅菜单栏）且自愈无效，"
-                                      "中止本库提取（已提取文章照常进入保存阶段）")
+                                _abort("    ❌ IMA AX 树已脱落（仅菜单栏）且自愈无效，"
+                                       "中止本库提取（已提取文章照常进入保存阶段）")
                                 wedge_unhealed = True
                             break
                         # 残留标签页投毒防护：关掉所有文章标签页再重试点击，
@@ -1432,6 +1453,16 @@ async def extract_articles(pid: int, window_id: int, kb_name: str = "AI"):
             # 被零新增保险丝判「列表已走完」，汇总 0/0/0 无任何翻页已死痕迹
             print(f"  ⚠️  本页滚动 {burst_failures}/10 次失败"
                   f"{'（翻页已死，重解析同页将触发无进展停止）' if burst_failures == 10 else ''}")
+        if (_SCROLL_CAP_STREAK >= _SCROLL_CAP_ABORT_STREAK
+                and wedge_restarts >= 1):
+            # 能力签名连败跨自愈仍在：授权/驱动级缺失重启治不了，续走只会重复
+            # 「短健康期→标签页开合→再脱落」的风暴。优雅中止（failed 计数武装
+            # 17:10 门控），滚动能力恢复（如补上屏幕录制授权）后照常补扫
+            _abort("  ❌ 滚动能力缺失（screenshot_context_missing 同签名连败且"
+                   "重启自愈无效），中止本库提取：纯树模式下坐标兜底滚动永久失败，"
+                   "深列表补扫无法进行；缓存窗口内条目已由 IDB 路径覆盖",
+                   reason="scroll_capability")
+            break
         if burst_failures >= 5:
             # 滚动连败多为 AX 已死的下游症状：立即探测主窗形态，wedge 则直接进
             # 自愈，避免走完「重解析同页 → 无进展停止」的弯路把死树误判成
@@ -1476,6 +1507,15 @@ async def extract_articles(pid: int, window_id: int, kb_name: str = "AI"):
         print(f"  ⚠️  滚动失败: {total_scroll_failures} 次"
               f"（翻页受限，可能有文章未被遍历到）")
     print(f"  数据库总计: {stats['total']} 篇 ({stats['kb_count']} 个知识库)")
+    return {
+        "new": total_new,
+        "skipped": total_skipped,
+        "failed": total_failed,
+        "deleted": total_deleted,
+        "aborted": aborted,
+        "abort_reason": abort_reason,
+        "scroll_failures": total_scroll_failures,
+    }
 
 
 # ==================== 主函数 ====================
@@ -1490,7 +1530,24 @@ async def main():
         default="AI",
         help="IMA 知识库名称（默认: AI）"
     )
+    parser.add_argument(
+        "--stop-on-known",
+        action="store_true",
+        help="补扫模式（IDB 回落专用）：扫到「本页标题全在库」即停，不等连续两页确认",
+    )
+    parser.add_argument(
+        "--known-before",
+        default=None,
+        metavar="UTC",
+        help="补扫停止判定只认该时刻之前入库的标题（UTC 'YYYY-MM-DD HH:MM:SS'）："
+             "IDB 回落补扫时，本轮 IDB 刚写入的条目不算「已入库」，须继续向下扫",
+    )
     args = parser.parse_args()
+    try:
+        known_before = _validate_known_before(args.known_before)
+    except ValueError:
+        parser.error(f"--known-before 格式须为 UTC 'YYYY-MM-DD HH:MM:SS'"
+                     f"（与 SQLite CURRENT_TIMESTAMP 同格式），收到: {args.known_before!r}")
 
     kb_name = args.src
 
@@ -1567,7 +1624,12 @@ async def main():
     print(f"✅ 识别到 {len(articles)} 篇文章，准备提取")
 
     # 开始提取
-    await extract_articles(pid, window_id, kb_name)
+    result = await extract_articles(pid, window_id, kb_name,
+                                    stop_on_known=args.stop_on_known,
+                                    known_before=known_before)
+    # 机器可读结果行（末行）：供 ima_incremental_update 结构化解析，替代/兜底
+    # stdout 日志正则。人读汇总已由 extract_articles 打印，此处不重复。
+    print(RESULT_PREFIX + json.dumps(result, ensure_ascii=False))
 
 
 if __name__ == "__main__":

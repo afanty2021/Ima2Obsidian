@@ -16,14 +16,35 @@ CREATE TABLE articles (
     url TEXT UNIQUE NOT NULL,              -- 文章 URL（唯一索引）
     title TEXT,                             -- 文章标题
     knowledge_base TEXT,                    -- 知识库名称
-    extracted_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,  -- 提取时间
+    extracted_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,  -- 提取时间（UTC；另用作补扫「此前已入库」的分界）
     y_position INTEGER,                     -- Y 位置（预留）
     status TEXT DEFAULT 'success',          -- 状态：success=正常 / deleted=已被发布者删除(永久跳过)
     obsidian_saved INTEGER DEFAULT 0,       -- 是否已保存到 Obsidian
     obsidian_saved_at TEXT,                 -- 保存时间
-    published_date TEXT                     -- 发布日期 (YYMMDD)
+    published_date TEXT                     -- 发布日期 (YYMMDD)，各写入者见下
 );
 ```
+
+#### published_date 的写入者与优先级
+
+| 写入者 | 何时写 | 语义 |
+|---|---|---|
+| IDB 提取器（`ima_idb_extractor.save_article`） | 入库时 | 缓存 `introduction` 里的「发布时间」（命中率约 96%），解析不到为 NULL |
+| IDB 提取器回填（`_backfill_published_date`） | 已入库条目再次出现在缓存窗口时 | **只补空**：该行 `published_date` 为 NULL/'' 才回填缓存解析日期——历史/AX 补进的无日期行随每轮提取逐步补全；已有日期（保存器页面/内容来源）绝不覆盖 |
+| AX 提取器（`save_article`，可选参数） | 入库时 | 目前不传（NULL） |
+| 保存器 `mark_saved`（`COALESCE(?, published_date)`） | 保存成功后 | **页面真日期 > DB 日期 > 今日**：页面 `#publish_time` 取不到时用 DB 里 IDB 写入的日期命名；两者皆无才按今日。今日兜底值**不覆盖** DB 已有的真实日期（`published_date_for_mark`） |
+| `reclaim_clippings.py`（`COALESCE(published_date, ?)`） | 认领滞留文件时 | DB 优先，新值只补空 |
+
+`INSERT OR IGNORE` 保证已入库行的标题与 `published_date` 不被后来的提取覆盖
+（唯一的例外是上表「IDB 回填」：显式 UPDATE、且只写空值）。
+该列无 CHECK 约束——消费方一律先过 6 位 YYMMDD 校验（保存器 `_valid_yymmdd`）再用于命名。
+
+#### extracted_at 的第二用途
+
+AX 补扫的停止判定靠它区分「此前已入库」与「本轮 IDB 刚写入」：
+`ima_incremental_update` 在 IDB 入库前取一个 UTC 时刻传给 AX
+（`--known-before 'YYYY-MM-DD HH:MM:SS'`），AX 只把 `extracted_at` 早于该时刻的行算作
+「已入库」。因此该列必须保持 SQLite `CURRENT_TIMESTAMP` 的 UTC 格式，不要改成本地时间。
 
 ### dead_articles 表（2026-09-21 提取侧拦截页黑名单）
 
@@ -92,7 +113,7 @@ FROM articles;
 
 ### 待保存文章
 ```sql
-SELECT id, url, title, knowledge_base
+SELECT id, url, title, knowledge_base, published_date
 FROM articles
 WHERE obsidian_saved = 0
   AND status = 'success'
@@ -150,5 +171,5 @@ UPDATE articles SET obsidian_saved = 0, obsidian_saved_at = NULL;
 ## 文件位置
 
 ```
-/Users/berton/Github/Ima2Obsidian/ima_articles.db
+/Users/berton/Github/myself/Ima2Obsidian/ima_articles.db
 ```

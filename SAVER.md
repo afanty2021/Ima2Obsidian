@@ -9,14 +9,23 @@
 ## 工作原理
 
 ### 1. 日期提取
-从微信文章页面 HTML 提取发布日期，支持多种格式：
 
-```javascript
-// 方法1: create_time: JsDecode('YYYY-MM-DD HH:MM')
-// 方法2: ori_create_time / create_timestamp (Unix 时间戳)
-// 方法3: var createTime = 'YYYY-MM-DD HH:MM'
-// 方法4: publish_time (URL 编码的 JSON 中)
-```
+文件命名日期（`YYMMDD title.md`）按三级优先取（2026-12-04 起）：
+
+| 优先级 | 来源 | 说明 |
+|---|---|---|
+| 1 | 页面真日期 | 打开文章后快照里的 `#publish_time`（冷启动渲染慢时短等 2s 经 JS 兜底重读） |
+| 2 | **DB 日期** | `articles.published_date`——IDB 提取器入库时从 IMA 缓存解析的发布日期（命中率约 96%）。页面取不到时用它命名，日志标「发布日期(DB 提取缓存)」 |
+| 3 | 今日 | 两者皆无才按今日命名，并打显式告警 |
+
+重命名阶段若从剪藏文件内容里读到 `*YYYY年M月D日*`，仍以内容日期为最高优先（现状不变）。
+
+落库同样守这个优先级（`mark_saved` 是 `COALESCE(?, published_date)`）：页面 / 内容日期照常
+写回；只有「今日兜底值」不会覆盖 DB 里已有的真实日期（`published_date_for_mark` 拦截）。
+`published_date` 使用前一律过 6 位 YYMMDD 校验，脏值视同没有。
+
+`--dry-run` 预览仍走 `extract_publish_date`（requests 抓页面 HTML 匹配 `create_time` /
+`ori_create_time` / `publish_time` 等四种格式）；正式跑已不用它——微信精简页对这些正则必失配。
 
 ### 2. 保存流程
 ```
@@ -55,7 +64,7 @@
 4. **早轮询 + 稳定性检查**：`find_and_rename_in_vault(..., require_stable=True)` 用双采样 size+mtime 防半成品
 5. **AX 就绪预算 30s → 12s**：生产日志显示旧预算天天超时而降级路径正常，只省等不改变行为
 
-评审跟进补充：publish_time 首读为空（冷启动渲染慢）时短等 2s 经 JS 兜底重读一次；两级日期来源都落空打显式告警（否则文件静默以今日命名）；轮询有 `MAX_PAGE_POLLS=60` 硬上限防垃圾返回空转。
+评审跟进补充：publish_time 首读为空（冷启动渲染慢）时短等 2s 经 JS 兜底重读一次；三级日期来源都落空打显式告警（否则文件静默以今日命名）；轮询有 `MAX_PAGE_POLLS=60` 硬上限防垃圾返回空转。
 
 **测试注意**：conftest 有 autouse fixture 默认将 `ima_obsidian_saver.execute_chrome_js` 置为失败桩——save_one_article 旧用例若真连本机 Chrome，轮询会烧满就绪预算（全量测试曾因此从 ~10s 涨到 ~165s）。需要真实链路语义的用例在测试内显式 patch 即可。
 

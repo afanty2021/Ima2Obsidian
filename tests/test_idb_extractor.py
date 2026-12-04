@@ -168,6 +168,28 @@ class TestReadKbSnapshot:
         assert idx.read_kb_snapshot("A", root=tmp_path) is None
         assert idx.read_kb_snapshot("AI ", root=tmp_path) is None
 
+    def test_subfolder_named_like_target_kb_is_not_a_match(self, tmp_path):
+        """KB 归属只认根目录名：别的库里有与目标库**同名的子文件夹**不算命中——
+        否则整个 blob（含那个库的根目录条目）会被当成目标库（2026-12-04 Max 评审 M-2）。"""
+        d = _blob_dir(tmp_path)
+        _write(d, "1041", build_kb_blob(KB_INV, "Invest", _arts(2),
+                                        subfolders={"folder_1": _arts(1, start=50)},
+                                        subfolder_names={"folder_1": "AI"}))
+        assert idx.read_kb_snapshot("AI", root=tmp_path) is None
+        snap = idx.read_kb_snapshot("Invest", root=tmp_path)      # 本库照常命中（含子文件夹）
+        assert [a["title"] for a in snap.articles] == ["文章0", "文章1", "文章50"]
+
+    def test_same_named_subfolder_loses_to_real_root_even_if_newer(self, tmp_path):
+        """两份 blob 并存：目标库自己的根目录 blob 必须胜出——即使同名子文件夹所在的
+        那个库条目更新（旧逻辑「任一 folder 名命中 + 按根最大 createTime 择优」会选错）。"""
+        d = _blob_dir(tmp_path)
+        _write(d, "0001", build_kb_blob(KB_AI, "AI", _arts(2)))                   # 较旧
+        _write(d, "0002", build_kb_blob(KB_INV, "Invest", _arts(2, start=10),    # 条目更新
+                                        subfolders={"folder_1": _arts(1, start=50)},
+                                        subfolder_names={"folder_1": "AI"}))
+        snap = idx.read_kb_snapshot("AI", root=tmp_path)
+        assert [a["title"] for a in snap.articles] == ["文章0", "文章1"]
+
     def test_searches_across_multiple_extension_dirs(self, tmp_path):
         d1 = _blob_dir(tmp_path, "ext1")
         d2 = _blob_dir(tmp_path, "ext2", number=2050)
@@ -246,6 +268,20 @@ class TestRun:
         result = idx.run("AI")
         assert (result.new, result.skipped) == (2, 1)
         assert result.fallback_needed is False   # 根列表有已入库条目
+
+    def test_run_never_stores_other_kb_articles_under_target_kb(self, tmp_path, db,
+                                                                monkeypatch):
+        """张冠李戴防线：磁盘上只有「别的库 + 与目标库同名子文件夹」的 blob 时，目标库
+        读盘必须判缓存不可用（回落 AX），一行都不许入库（2026-12-04 Max 评审 M-2）。"""
+        d = _blob_dir(tmp_path)
+        _write(d, "1041", build_kb_blob(KB_INV, "Invest", _arts(2),
+                                        subfolders={"folder_1": _arts(1, start=50)},
+                                        subfolder_names={"folder_1": "AI"}))
+        monkeypatch.setattr(idx, "IDB_BLOB_ROOT", tmp_path)
+        result = idx.run("AI")
+        assert result.source == "ax"
+        with sqlite3.connect(db) as conn:
+            assert conn.execute("SELECT COUNT(*) FROM articles").fetchone()[0] == 0
 
     def test_run_does_not_overwrite_existing_published_date(self, tmp_path, db, monkeypatch):
         """已入库行（含旧 published_date）不被 INSERT OR IGNORE 覆盖。"""

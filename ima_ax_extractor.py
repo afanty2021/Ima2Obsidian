@@ -53,6 +53,14 @@ MAX_PAGES = 65
 MAX_CONSECUTIVE_SEEN = 2
 # 连续「有候选但零新增」走查页数上限：标题预检与 DB 标题系统性失配时的止损线
 MAX_ZERO_NEW_WALK_PAGES = 3
+# 补扫模式（--stop-on-known）的降级告警：走查在「疑似未知候选点开后零新增」处
+# 早停（连续已存在早停 / 零新增熔断），没走到「整页此前已入库」的正常停止点。
+# 两处早停在补扫模式下都打印——标题系统性失配时补扫会停在缓存窗口内，窗口外
+# 的更早条目本轮未覆盖且不计失败，没有这行日志就无从发现
+_RESCAN_EARLY_STOP_WARNING = (
+    "  ⚠️  补扫提前停止：疑似未知候选逐一点开后零新增，未走到「整页此前已入库」的"
+    "正常停止点。若为 AX 卡片标题与库内标题系统性失配，缓存窗口外的更早条目本轮"
+    "未被覆盖（不计失败、不触发 17:10 补扫）")
 # 单库提取中 AX 脱落自愈（重启 ima + 重新导航）的次数上限，耗尽才中止本库
 MAX_WEDGE_RESTARTS_PER_KB = 5
 # 单库轻量复活（换 session / hide+show / 最小化往返，秒级、原位续走）次数上限；
@@ -878,6 +886,10 @@ async def extract_articles(pid: int, window_id: int, kb_name: str = "AI",
     全在库就停会在第 1 页截停、补扫空转。给定该时刻（IDB 入库前的 UTC
     'YYYY-MM-DD HH:MM:SS'）后，停止判定只认 **此前**已入库的标题：整页都是本轮
     刚写入的条目 → 只滚动不点击继续向下；整页均为此前已入库（或已标记拦截页）→ 停。
+
+    补扫若在两处「候选点开后零新增」早停（连续已存在 / 零新增熔断）收尾——即没
+    走到上述正常停止点——额外打印 _RESCAN_EARLY_STOP_WARNING：标题系统性失配时
+    补扫会停在缓存窗口内，这行日志是该降级唯一的可见信号。
     """
     print("\n" + "=" * 60)
     print(f"开始批量提取（{kb_name} 知识库）")
@@ -1365,6 +1377,8 @@ async def extract_articles(pid: int, window_id: int, kb_name: str = "AI",
                     if consecutive_seen >= consecutive_stop_at:
                         print(f"\n  ⚠️  连续 {consecutive_seen} 篇已存在（本页 {len(unknown_titles)} 个"
                               f"疑似未知标题均为误报），可能已全部提取")
+                        if stop_on_known:
+                            print(_RESCAN_EARLY_STOP_WARNING)
                         should_stop = True
                         break  # finally 负责关闭标签页
                 else:
@@ -1432,6 +1446,8 @@ async def extract_articles(pid: int, window_id: int, kb_name: str = "AI",
                     if zero_new_walk_pages >= MAX_ZERO_NEW_WALK_PAGES:
                         print(f"  ⚠️  连续 {zero_new_walk_pages} 页有候选但零新增"
                               f"（标题预检与库系统性失配），停止翻页")
+                        if stop_on_known:
+                            print(_RESCAN_EARLY_STOP_WARNING)
                         break
             else:
                 zero_new_walk_pages = 0

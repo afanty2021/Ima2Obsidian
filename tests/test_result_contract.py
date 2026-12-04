@@ -173,7 +173,12 @@ class TestStructuredMatchesRegex:
          {"new": 5, "skipped": 0, "failed": 0, "aborted": True}),
         (["  中止本库提取", "  本次新增: 1 篇", "  本次跳过: 0 篇", "  本次失败: 2 篇"],
          {"new": 1, "skipped": 0, "failed": 2, "aborted": True}),
-    ], ids=["全成功", "部分失败", "wedge中止零失败", "wedge中止有失败"])
+        (["  ❌ 滚动能力缺失（screenshot_context_missing 同签名连败且重启自愈无效），"
+          "中止本库提取：纯树模式下坐标兜底滚动永久失败",
+          "  本次新增: 0 篇", "  本次跳过: 0 篇", "  本次失败: 0 篇"],
+         {"new": 0, "skipped": 0, "failed": 0, "aborted": True,
+          "abort_reason": "scroll_capability"}),
+    ], ids=["全成功", "部分失败", "wedge中止零失败", "wedge中止有失败", "滚动能力熔断"])
     def test_same_stats(self, lines, payload):
         stdout = "\n".join(lines)
         assert inc._stats_from_result(payload) == inc._parse_extractor_stats(stdout)
@@ -380,6 +385,19 @@ class TestFallbackRescan:
         cutoff = cmd[cmd.index("--known-before") + 1]
         assert datetime.strptime(cutoff, "%Y-%m-%d %H:%M:%S")
 
+    @pytest.mark.parametrize("ax_failed, expected", [(0, 2), (1, 3)],
+                             ids=["补扫全成功", "补扫也有失败"])
+    def test_rescan_keeps_idb_entry_failures(self, temp_db, monkeypatch,
+                                             ax_failed, expected):
+        """IDB 逐篇入库失败必须并入合计：补扫成功时不能把该库报成 0 失败，否则
+        17:10 门控不补扫（2026-12-04 Max 评审 M-1）。"""
+        init_database()
+        _env(monkeypatch,
+             idb=ExtractResult(new=50, skipped=0, failed=2, fallback_needed=True),
+             ax_stdout=[_result_line({**AX_OK, "failed": ax_failed})])
+        assert inc.update_knowledge_base(KB) == {
+            "new": 53, "skipped": 1, "failed": expected}
+
     def test_known_before_captured_before_idb_inserts(self, temp_db, monkeypatch):
         """cutoff 必须取在 IDB 入库**之前**——否则 IDB 刚写入的行会被补扫当成「此前已入库」。
 
@@ -580,6 +598,20 @@ class TestRunLevelScrollCapabilityDead:
         inc.update_knowledge_base(KB)
         inc.update_knowledge_base("Andrew")
         assert rec["popen"].call_count == 2
+
+    def test_log_anchor_without_result_line_also_sets_flag(self, temp_db, monkeypatch):
+        """结果行缺失 / 损坏 → 走正则兜底：滚动能力熔断的日志锚同样要置 run 级标志，
+        否则其余库会各自重演自愈风暴（2026-12-04 Max 评审 M-3）。"""
+        init_database()
+        monkeypatch.setattr(inc, "_AX_SCROLL_CAPABILITY_DEAD", False)
+        rec = _env(monkeypatch, idb=ExtractResult(source="ax", fallback_needed=True),
+                   ax_stdout=["  ❌ 滚动能力缺失（screenshot_context_missing 同签名连败且"
+                              "重启自愈无效），中止本库提取：纯树模式下坐标兜底滚动永久失败",
+                              "  本次新增: 0 篇", "  本次跳过: 0 篇", "  本次失败: 0 篇"])
+        assert inc.update_knowledge_base(KB) == {"new": 0, "skipped": 0, "failed": 1}
+        inc.update_knowledge_base("Andrew")
+        assert rec["popen"].call_count == 1          # 第二库未再启 AX 子进程
+        assert "跳过 AX 提取器" in _log_text()
 
     def test_stats_from_result_passes_abort_reason(self):
         stats = inc._stats_from_result({"new": 1, "skipped": 0, "failed": 0,

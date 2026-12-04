@@ -145,7 +145,8 @@ def read_kb_snapshot(kb_name: str, root: Optional[Path] = None,
       最大 createTime」最新者，平手取 mtime 新者；
     - 单个 blob 解码失败（损坏/半写入）记入 skipped_blobs 后继续，全部失败
       或找不到目标 KB → None；
-    - KB 按 basicInfo.name **精确**匹配（防「A」误命中「AI」）。
+    - KB 按根目录 basicInfo.name **精确**匹配（防「A」误命中「AI」）；子文件夹名
+      不作依据，见函数内注释。
     """
     root = Path(root) if root is not None else IDB_BLOB_ROOT
     best: Optional[KbSnapshot] = None
@@ -164,20 +165,18 @@ def read_kb_snapshot(kb_name: str, root: Optional[Path] = None,
             except (IDBFormatError, OSError):
                 skipped.append(path.name)
                 continue
-            # KB 归属：以根目录 basicInfo.name 为准（子文件夹条目的 kb_name
-            # 与根相同；根目录无微信文章时仍需靠根 folder 判定归属）
+            # KB 归属：**只认根目录** basicInfo.name（key == knowledgeBaseId 的
+            # folder）。子文件夹名不作匹配依据——别的库若有与目标库同名的子文件夹，
+            # 按名命中会把那整个 blob（含其根目录条目）当成目标库，把别的库的文章
+            # 入库到目标库且静默（2026-12-04 Max 评审 M-2）。根目录无微信文章时仍
+            # 靠根 folder 判定归属。
             folders = value.get("value", value).get("folders", {})
-            names = {
-                (f.get("basicInfo") or {}).get("name")
-                for f in folders.values() if isinstance(f, dict)
-                and f.get("knowledgeBaseId") is not None
-            }
             root_names = {
                 (f.get("basicInfo") or {}).get("name")
                 for fid, f in folders.items()
                 if isinstance(f, dict) and f.get("knowledgeBaseId") == fid
             }
-            if kb_name not in root_names and kb_name not in names:
+            if kb_name not in root_names:
                 continue
             try:
                 mtime = path.stat().st_mtime

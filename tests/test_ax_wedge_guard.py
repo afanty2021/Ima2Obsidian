@@ -976,6 +976,12 @@ class TestScrollCapabilityFastAbort:
         assert result["abort_reason"] == "scroll_capability"
         assert calls["restart"] == 1          # 一次自愈证明重启无效即熔断
         assert calls["scroll"] == 20          # 两轮 burst 即止，不再空转
+        # 调度侧正则兜底必须认得这份**真实**输出里的熔断锚：两侧字面量各写各的，
+        # 漂移即兜底失效——结果行缺失时其余库会各自重演风暴（Max 评审 M-3）
+        import ima_incremental_update as inc
+        fallback = inc._parse_extractor_stats(out)
+        assert fallback["abort_reason"] == "scroll_capability"
+        assert fallback["failed"] >= 1        # 「中止本库提取」锚同时武装 17:10 门控
 
     def test_success_after_heal_resets_streak_and_never_aborts(self, temp_db,
                                                                monkeypatch, capsys):

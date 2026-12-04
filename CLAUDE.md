@@ -41,7 +41,7 @@ cua-driver serve &
 # 调度入口（定时任务跑的就是它）：IDB 优先，必要时自动回落 AX
 python3 ima_incremental_update.py            # 全部知识库：提取 + 保存
 python3 ima_incremental_update.py --kb AI    # 只处理指定库
-python3 ima_incremental_update.py --dry-run  # 预览：按当前缓存报告将新增（不导航、不写库）
+python3 ima_incremental_update.py --dry-run  # 预览：按当前缓存报告将新增（不导航、不写库；仍会激活/拉起 IMA）
 
 # 单独跑 IDB 提取器（只读盘；缓存新旧见日志「缓存更新于」）
 python3 ima_idb_extractor.py --src AI --dry-run
@@ -129,9 +129,12 @@ Ima2Obsidian/
 - **cua-driver 0.31+**: 项目走纯树模式（不消费截图）；提取/保存的元素动作只认 `element_token`，代码已双模（token 优先/index 回退 ≤0.8）。授权要求：辅助功能 + 屏幕录制 + **direct capture**（macOS 新门，独立于屏幕录制；`cua-driver permissions grant` 是官方补授权+实时验证入口，2026-12-04 已补齐）。x/y 兜底滚动依赖驱动端 screenshot context（只在**同 session 带截图读过该窗口**后建立）——纯树管线里该路径常态失败并触发熔断，element_token 定向滚轮不受影响、是正路。**手动启动守护进程须带门旁路** `CUA_DRIVER_RS_PERMISSIONS_GATE=0 cua-driver serve &`（否则缺授权时挂交互门等点击，无人值守必死；`ima_incremental_update` 自动启动已注入该变量）
 - **提取日志关键字**: `缓存命中`（IDB 路径）/ `未刷新` → `重新点击侧边栏导航`（自动重试刷新）/
   `回落 AX 提取器`（已降级到 AX）/ `滚动能力缺失`（AX 滚动熔断，同库优雅中止）/
-  `跳过 AX 提取器`（熔断后本轮其余库跳过 AX，下轮照常重试）。提取器 stdout 末行的
+  `跳过 AX 提取器`（熔断后本轮其余库跳过 AX，下轮照常重试）/ `补扫提前停止`（补扫没走到
+  「整页此前已入库」就早停——多为 AX 卡片标题与库内标题失配，窗口外积压本轮未覆盖）。
+  提取器 stdout 末行的
   `@@RESULT@@ <JSON>` 是跨进程结果契约（单源 `ima_common.RESULT_PREFIX`），调度侧优先解析它、
-  日志正则仅兜底——改提取器输出时不要动这个前缀和 `本次新增/跳过/失败`、`中止本库提取` 锚点
+  日志正则仅兜底——改提取器输出时不要动这个前缀和 `本次新增/跳过/失败`、`中止本库提取`、
+  `滚动能力缺失` 锚点
 - **浏览器**: Chrome/Edge/Safari 需安装 Obsidian Web Clipper
 - **Obsidian**: 保存期间需运行并打开目标 Vault（更新脚本会自动拉起）
 - **运行收尾**: 更新结束后脚本自动退出 IMA/Obsidian/Chrome 及 cua-driver 守护进程（无人值守运行时；交互式终端手动跑或加 `--no-cleanup` 则不收尾；cua-driver 下次运行会自动拉起）

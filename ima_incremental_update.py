@@ -977,6 +977,9 @@ def _parse_extractor_stats(stdout):
     时提取器优雅 break、exit 0，若本次失败恰为 0（截断点前的卡全部入库），
     该库会被计成功、17:10 门控不补扫——截断点以下的新文要等列表翻页才可见。
     故见标记即把 failed 抬到 ≥1，武装门控（与结构化路径共用 _arm_abort_marker）。
+
+    「滚动能力缺失」锚（AX 滚动熔断的中止日志）透出为 abort_reason="scroll_capability"：
+    结构化路径靠结果行的同名字段触发 run 级「其余库跳过 AX」，兜底路径不能缺位。
     """
     new_count = 0
     skipped_count = 0
@@ -999,8 +1002,12 @@ def _parse_extractor_stats(stdout):
             except (ValueError, IndexError):
                 pass
 
-    return {"new": new_count, "skipped": skipped_count,
-            "failed": _arm_abort_marker(extract_failed, "中止本库提取" in stdout)}
+    stats = {"new": new_count, "skipped": skipped_count,
+             "failed": _arm_abort_marker(extract_failed, "中止本库提取" in stdout)}
+    # 锚字面须与 ima_ax_extractor 熔断中止日志一致（test_ax_wedge_guard 以真实输出钉死）
+    if "滚动能力缺失" in stdout:
+        stats["abort_reason"] = "scroll_capability"
+    return stats
 
 
 def _arm_abort_marker(extract_failed: int, aborted: bool) -> int:
@@ -1280,7 +1287,8 @@ def update_knowledge_base(kb_name: str, dry_run: bool = False) -> dict:
 
     new_count = base_new + stats["new"]
     skipped_count = base_skipped + stats["skipped"]
-    extract_failed = stats["failed"]
+    # IDB 逐篇入库失败同样并入：补扫成功时不能把该库报成 0 失败而绕过 17:10 补扫
+    extract_failed = stats["failed"] + (idb.failed if idb_hit else 0)
 
     log(f"✅ {kb_name} 更新完成: 新增 {new_count}, 跳过 {skipped_count}")
     if extract_failed:
@@ -1385,7 +1393,7 @@ def main():
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="预览模式，不实际执行"
+        help="预览模式：不导航、不写库（仍会激活/拉起 IMA）"
     )
     parser.add_argument(
         "--no-save",

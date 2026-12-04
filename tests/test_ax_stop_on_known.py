@@ -192,6 +192,69 @@ class TestStopOnKnownRescan:
         out = capsys.readouterr().out
         assert "继续向下补扫" in out
         assert "补扫模式：本页所有标题均已在库，停止补扫" in out
+        assert "补扫提前停止" not in out          # 走到正常停止点，不该有降级告警
+
+
+class TestStopOnKnownMismatchWarning:
+    """标题系统性失配时补扫的降级必须可见（2026-12-04 Max 评审 M-4）。
+
+    形态：AX 卡片标题与库内标题对不上 → 每页都有「未知候选」，点开却全部已在库。
+    补扫会在缓存窗口内停住（窗口外的更早条目本轮未覆盖），且不计失败、不触发
+    17:10 补扫。走查行为不变（无法离线验证），但两处早停都必须打显式告警。
+    """
+
+    DB_TITLE = "库内标题与列表标题对不上"
+    KNOWN = ("https://mp.weixin.qq.com/s/known-a", "https://mp.weixin.qq.com/s/known-b")
+    BEFORE = "2026-12-04 09:00:00"
+
+    def _seed(self):
+        init_database()
+        for u in self.KNOWN:
+            assert save_article(u, self.DB_TITLE, "AI") is True
+
+    def _pages(self, n):
+        """n 页失配页：每页 2 个「列表标题」（预检判未知），URL 却均已入库。
+        URL 交替给：launchd 形态下页面标题读不到，幻影校验退化为「与上一篇不同」。"""
+        pages = [_p(f"列表标题{p}-甲", f"列表标题{p}-乙") for p in range(n)]
+        urls = [self.KNOWN[i % 2] for i in range(2 * n)]
+        return pages, urls
+
+    def test_consecutive_seen_stop_warns_in_rescan_mode(self, temp_db, monkeypatch, capsys):
+        """主场景：第 2 页即触发「连续 N 篇已存在」早停（早于 3 页零新增熔断）。"""
+        self._seed()
+        pages, urls = self._pages(5)
+        result, parsed, _ = _walk(
+            monkeypatch, stop_on_known=True, known_before=self.BEFORE,
+            old_titles={self.DB_TITLE}, pages=[{self.DB_TITLE}, *pages], urls=urls)
+        assert len(parsed) == 2
+        assert (result["new"], result["skipped"], result["aborted"]) == (0, 4, False)
+        out = capsys.readouterr().out
+        assert "可能已全部提取" in out                    # 停在「连续已存在」早停
+        assert "补扫提前停止" in out
+
+    def test_zero_new_fuse_warns_in_rescan_mode(self, temp_db, monkeypatch, capsys):
+        self._seed()
+        # 放宽「连续已存在」早停，让零新增熔断先到
+        monkeypatch.setattr(ima_ax_extractor, "MAX_CONSECUTIVE_SEEN", 5)
+        pages, urls = self._pages(5)
+        result, parsed, _ = _walk(
+            monkeypatch, stop_on_known=True, known_before=self.BEFORE,
+            old_titles={self.DB_TITLE}, pages=[{self.DB_TITLE}, *pages], urls=urls[:6])
+        assert len(parsed) == 3
+        assert (result["new"], result["aborted"]) == (0, False)
+        out = capsys.readouterr().out
+        assert "连续 3 页有候选但零新增" in out           # 停在零新增熔断
+        assert "补扫提前停止" in out
+
+    def test_default_mode_keeps_old_logs_without_warning(self, temp_db, monkeypatch, capsys):
+        """非补扫模式不加告警：这两个早停在那边是既有的正常收尾。"""
+        self._seed()
+        pages, urls = self._pages(5)
+        _walk(monkeypatch, stop_on_known=False,
+              pages=[{self.DB_TITLE}, *pages], urls=urls)
+        out = capsys.readouterr().out
+        assert "可能已全部提取" in out
+        assert "补扫提前停止" not in out
 
 
 class TestLoadDbTitlesBefore:

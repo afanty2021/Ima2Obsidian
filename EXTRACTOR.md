@@ -40,7 +40,7 @@ IMA（`com.tencent.imamac`，内嵌 Chromium）把每个知识库的条目列表
 | 缓存字段 | 提取结果 |
 |---|---|
 | `folders[kbId]`，`key == knowledgeBaseId` | 根目录（`is_root=True`）；其余 key 为子文件夹 |
-| `basicInfo.name` | 知识库名（**精确**匹配，防「A」误命中「AI」） |
+| 根目录的 `basicInfo.name` | 知识库名（**精确**匹配，防「A」误命中「AI」）。只认根目录：子文件夹名不作归属依据，别的库有与目标库同名的子文件夹也不会命中（否则整个 blob 被当成目标库，别的库的文章入库到目标库） |
 | `list[].mediaType == 6` | 公众号文章（其余条目忽略） |
 | `list[].sourcePath` | 原始微信 URL（经 `normalize_url` 规范化后入库） |
 | `list[].title` | 标题（无截断） |
@@ -112,6 +112,13 @@ python3 ima_idb_extractor.py --src AI [--dry-run] [--root-only]
 场景。`known_before` 取在 IDB 入库**之前**，与 `articles.extracted_at`
 （SQLite `CURRENT_TIMESTAMP`，UTC）同格式直接比较。
 
+补扫若没走到「整页此前已入库」的正常停止点，而是在两处「疑似未知候选点开后零新增」
+早停收尾（「连续 N 篇已存在」早停 / `MAX_ZERO_NEW_WALK_PAGES` 熔断），会额外打印
+「补扫提前停止」告警：典型成因是 AX 卡片标题与库内标题系统性失配——此时补扫停在
+缓存窗口内，窗口外的更早条目本轮未覆盖，且不计失败、不触发 17:10 补扫，这行日志是该
+降级唯一的可见信号（实测已在库条目的 IDB 标题与 AX 写入库的标题 158/158 归一化一致，
+正常数据下不该出现）。IDB 命中后的补扫合并统计里，IDB 逐篇入库失败数并入该库失败数。
+
 IDB 侧任何异常（含模块导入失败）一律吞掉并回落 AX：快速路径绝不能拖垮既有 AX 路径。
 
 ### 结构化结果契约
@@ -122,7 +129,8 @@ IDB 侧任何异常（含模块导入失败）一律吞掉并回落 AX：快速�
 （双保险，日志锚点不动）。`aborted=true`（AX 自愈预算耗尽的优雅中止，exit 0）会把
 `failed` 抬到 ≥1，武装 17:10 补扫门控——与日志锚点「中止本库提取」同一语义；
 `abort_reason="scroll_capability"`（滚动能力熔断，见 AX 章节）额外触发调度侧本轮
-AX 跳过。
+AX 跳过。兜底路径对等：日志里出现「滚动能力缺失」锚同样透出 `abort_reason`
+（否则结果行缺失时其余库会各自重演自愈风暴）。
 
 ---
 

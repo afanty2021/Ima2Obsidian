@@ -132,11 +132,14 @@ def _folder(kb_id: str, kb_name: str, items: list, is_end: bool,
 
 
 def build_kb_blob(kb_id: str, kb_name: str, articles: list, is_end: bool = False,
-                  total_size: int = 0, subfolders: dict = None) -> bytes:
+                  total_size: int = 0, subfolders: dict = None,
+                  subfolder_names: dict = None) -> bytes:
     """构造「单个知识库 + 可选子文件夹」的 blob。
 
     articles：[(title, url, create_time, introduction)] 元组列表（根目录）；
-    subfolders：{folder_id: [(title, url, create_time, introduction), ...]}。
+    subfolders：{folder_id: [(title, url, create_time, introduction), ...]}；
+    subfolder_names：{folder_id: 子文件夹名}，缺省与根同名（真实数据的常见形态）——
+    用于构造「子文件夹与别的知识库同名」的归属用例。
     """
     root_items = [
         _article(t, u, kb_id, kb_id, create_time=ct, introduction=intro)
@@ -145,7 +148,7 @@ def build_kb_blob(kb_id: str, kb_name: str, articles: list, is_end: bool = False
     folders = {kb_id: _folder(kb_id, kb_name, root_items, is_end, total_size)}
     for fid, items in (subfolders or {}).items():
         folders[fid] = _folder(
-            kb_id, kb_name,
+            kb_id, (subfolder_names or {}).get(fid, kb_name),
             [_article(t, u, fid, kb_id, create_time=ct, introduction=intro)
              for t, u, ct, intro in items],
             is_end=True,

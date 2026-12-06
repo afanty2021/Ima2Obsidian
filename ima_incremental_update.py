@@ -40,7 +40,7 @@ from ima_common import (
     save_snapshot_and_report_drift,
     get_ima_main_window, ensure_appnap_disabled,
     get_save_wall_cooldown_remaining, RESULT_PREFIX,
-    is_screen_locked,
+    screen_lock_status,
 )
 
 # 提取器子进程总预算（秒）：到点强杀（threading.Timer），防止病态场景拖穿夜窗
@@ -335,7 +335,14 @@ def is_on_kb_list(kb_name: str) -> bool:
 
 
 def wake_screen():
-    """轻量唤醒屏幕（应对显示器休眠）"""
+    """轻量唤醒屏幕（应对显示器休眠）
+
+    与 ima_common.wake_display 职责相近，但不要合并。caffeinate 会阻塞到
+    -t 到点才退出，这里的 timeout 与 -t 同为 5 秒，所以第一段实际总是
+    TimeoutExpired 被 except 吞掉，其后的发键（左方向键）从未执行；改用
+    wake_display（超时 +5 秒、正常返回）会让那段休眠的发键复活，交互式
+    运行时会往用户正在用的前台应用发键。
+    """
     try:
         subprocess.run(
             ["caffeinate", "-u", "-t", "5"],
@@ -1448,16 +1455,24 @@ def main():
 
     # 锁屏预检（2026-12-06 实战：锁屏时 saver 连续 popup_missing 熔断 0 落盘，
     # IMA 也无法真正前台渲染）。先 caffeinate -u 点亮（熄屏未锁场景唤醒后可
-    # 继续），再查前台 ASN 的 bundleID：NULL = 锁屏签名，本轮立即中止——此时
+    # 继续），再读会话锁屏标志（Quartz CGSSessionScreenIsLocked；不可用时回落
+    # lsappinfo——锁屏时前台是 loginwindow）：已锁则本轮立即中止——此时
     # 连 cua-driver/IMA 都不该拉起（无头拉起的应用要么不渲染、要么把后续轮次
     # 的环境搞脏）。dry-run 会激活/拉起 IMA，同样受闸。中止不写运行状态文件
-    # （write_run_state 只归真实跑完的轮次），17:10 兜底槽照常按「今天还没
-    # 真实运行」逻辑补跑——16:10 锁屏中止、17:10 解锁后能自然接上。
-    if is_screen_locked():
-        log("🚫 疑似锁屏（前台应用无 bundleID）——UI 自动化前提失效，本轮中止；"
+    # （write_run_state 只归真实跑完的轮次）：周二/周四 16:10 锁屏中止后，17:10
+    # 兜底槽按「今天还没真实运行」自然接上；周日 18:10 是当天唯一的槽，锁屏
+    # 中止即丢掉本周该槽，下一次机会是周二 16:10（要补只能手动重跑）。
+    # 两路信号都不可用时（Quartz 缺失且 lsappinfo 非零退出/超时/缺失）走
+    # fail-open 照跑，但必须单独留痕：「✅ 通过」只留给真检测过的轮次。
+    locked, verified, lock_detail = screen_lock_status()
+    if locked:
+        log(f"🚫 疑似锁屏（{lock_detail}）——UI 自动化前提失效，本轮中止；"
             "解锁后可手动重跑，或等待下一时槽")
         return
-    log("✅ 锁屏预检通过")
+    if verified:
+        log(f"✅ 锁屏预检通过（{lock_detail}）")
+    else:
+        log(f"⚠️ 锁屏预检通道异常，保守放行（{lock_detail}）")
 
     # 确保 cua-driver daemon 运行
     if not args.dry_run:

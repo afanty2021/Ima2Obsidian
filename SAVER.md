@@ -111,6 +111,8 @@
 
 `--skip-preflight` 可强制跳过；dry-run 只提示不阻断。Local State 读不到时仅警告放行。
 
+> **锁屏是预检管不到的前提**：锁屏/熄屏时被拉起的 Chrome 是无头实例（进程存活、AppleScript 逻辑窗口可读，但真实窗口 0、无法成为前台），Web Clipper 弹窗永远不出现，保存器会连续 `popup_missing` 熔断、0 落盘（2026-12-06）。调度入口 `ima_incremental_update.py` 开跑前有锁屏预检（日志关键字 `疑似锁屏`），**手动运行本保存器没有**——先确认屏幕已解锁。
+
 ### 2. 弹窗回执 + AX 优先（clipper 模式 `trigger_clipper_with_receipt`）
 
 旧流程是"热键 fire-and-forget + 25s 文件轮询"，命令层没响应也要空等。新流程：

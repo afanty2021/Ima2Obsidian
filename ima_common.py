@@ -14,6 +14,7 @@ import subprocess
 from contextlib import closing
 from datetime import datetime, timedelta
 from pathlib import Path
+from typing import Optional, Tuple
 from urllib.parse import urlparse
 
 # ==================== 配置 ====================
@@ -309,49 +310,145 @@ def wake_display(seconds: int = 5) -> bool:
 
     熄屏（未锁）场景点亮后 GUI 会话即可用；锁屏场景点亮只为让锁屏
     预检的检测环境确定（断言顺带覆盖到调度侧 caffeinate -d 接管前的空窗）。
-    失败不致命——返回 False 由调用方继续走检测，检测自身有 fail-open。
-    except Exception 而非窄元组：检测在任何环境下都只能是尽力而为
-    （二进制缺失/超时/测试替身的 subprocess 行为偏差都不该炸调用方）。
+    caffeinate 会一直阻塞到 -t 到点才退出，所以本函数耗时约 seconds 秒。
+    失败不致命——返回 False，调用方继续走检测并把它记进取证信息
+    （检测自身有 fail-open）。非零退出同样算失败。
+
+    与 ima_incremental_update.wake_screen 职责相近，但不要合并：那边的
+    caffeinate 超时与 -t 同为 5 秒，第一段实际总是 TimeoutExpired 被吞、
+    其后的发键从未执行；换成本函数（超时 +5 秒、正常返回）会让休眠的发键
+    复活。except 收窄为 (OSError, subprocess.SubprocessError)：只吞二进制
+    缺失、超时这类环境异常——try 块里只有一条 subprocess 调用，没有别的
+    逻辑需要替测试兜底。
     """
     try:
-        subprocess.run(["caffeinate", "-u", "-t", str(seconds)],
-                       capture_output=True, timeout=seconds + 5)
-        return True
-    except Exception:
+        proc = subprocess.run(["caffeinate", "-u", "-t", str(seconds)],
+                              capture_output=True, timeout=seconds + 5)
+        return proc.returncode == 0
+    except (OSError, subprocess.SubprocessError):
         return False
 
 
-def is_screen_locked() -> bool:
+def _run_probe(args, timeout: int = 5):
+    """跑一条外部查询命令，返回 (stdout, 失败原因)，二者必有一个为 None。
+
+    失败原因覆盖非零退出（带退出码与 stderr 摘要）和环境异常（二进制缺失、
+    超时），调用方据此 fail-open；检测逻辑自身的编程错误不在此吞。
+    stdout 一律按文本解码，非法字节替换而非抛错。
+    """
+    label = " ".join(args[:2])
+    try:
+        proc = subprocess.run(args, capture_output=True, text=True,
+                              errors="replace", timeout=timeout)
+    except (OSError, subprocess.SubprocessError) as e:
+        return None, f"{label} 异常: {type(e).__name__}: {e}"
+    if proc.returncode != 0:
+        return None, (f"{label} 退出码 {proc.returncode}: "
+                      f"{' '.join(proc.stderr.split())[:200] or '（无 stderr）'}")
+    return proc.stdout, None
+
+
+# 锁屏界面由 loginwindow 托管：锁屏时 lsappinfo front 给出的就是它（2026-12-07
+# 真机锁屏采样）。最初的事故记录写的是「bundleID 为 NULL」，实测是错的——
+# -only 输出里的 [ NULL ] 应用名 / bundle path 只是占位符，bundleID 那行有值。
+LOCK_SCREEN_BUNDLE_ID = "com.apple.loginwindow"
+# CoreGraphics 会话字典里的锁屏标志（未锁屏时这个键整个不存在）
+SESSION_LOCKED_KEY = "CGSSessionScreenIsLocked"
+
+
+def _quartz_screen_is_locked() -> Tuple[Optional[bool], str]:
+    """CoreGraphics 会话字典里的锁屏标志。返回 (是否锁屏 或 None, 失败原因)。
+
+    launchd 用的系统 /usr/bin/python3 自带 pyobjc 的 Quartz，Homebrew 的
+    python3 没有——不可用时返回 None，由调用方回落 lsappinfo。
+    try 块里只有 import 和一次调用，pyobjc 的异常类型又不在标准异常体系内，
+    所以宽捕；失败原因会进取证信息，不会静默。
+    """
+    try:
+        import Quartz
+        session = Quartz.CGSessionCopyCurrentDictionary() or {}
+        return bool(session.get(SESSION_LOCKED_KEY)), ""
+    except Exception as e:
+        return None, f"Quartz 不可用（{type(e).__name__}: {e}）"
+
+
+def _front_app() -> Tuple[str, Optional[str], str]:
+    """前台应用的 bundleID。返回 (kind, bundle_id, 取证信息)。
+
+    kind="app"：前台是带 bundleID 的应用，bundle_id 即其值（锁屏时是
+    loginwindow）；kind="null"：有前台 ASN 但 bundleID 为 NULL 或查询空输出；
+    kind="error"：检测通道异常（非零退出/缺失/超时），取证信息是原因。
+    """
+    out, err = _run_probe(["lsappinfo", "front"])
+    if out is None:
+        return "error", None, err
+    asn = out.strip()
+    if not asn:
+        return "null", None, "lsappinfo front 无输出（rc=0）"
+    out, err = _run_probe(["lsappinfo", "info", "-only", "bundleID", asn])
+    if out is None:
+        return "error", None, err
+    m = re.search(r'bundleID="([^"]+)"', out)
+    if m:
+        return "app", m.group(1), f"前台 ASN {asn} bundleID={m.group(1)}"
+    return "null", None, (f"前台 ASN {asn} 无 bundleID: "
+                          f"{' '.join(out.split())[:400] or '（空输出）'}")
+
+
+def screen_lock_status() -> Tuple[bool, bool, str]:
     """锁屏/熄屏导致 GUI 自动化不可用的检测（调度侧前置闸）。
 
-    锁屏签名：lsappinfo front 返回 ASN，但 bundleID 解析不到（[ NULL ]）。
+    返回 (locked, verified, detail)，调度侧据此分三态打日志：
+    - locked=True：已锁屏，本轮该中止；
+    - locked=False, verified=True：确认未锁屏；
+    - locked=False, verified=False：检测通道异常，fail-open 保守照跑。
+    verified 单独给出，是因为「没检测成」不能冒充「检测通过」——通道坏了
+    还打通过，下次真出锁屏事故时日志会把排查引向歧义。
+    detail 是取证信息（两路信号的原始结果，或失败原因）。
+
+    判定信号（2026-12-07 凌晨真机锁屏态采样，Quartz 报已锁时逐字抄的）：
+    - 首选 CoreGraphics 会话字典的 CGSSessionScreenIsLocked：直接读会话的
+      锁屏标志，不依赖前台是谁；
+    - Quartz 不可用（Homebrew python3、调用失败）时回落 lsappinfo：锁屏时
+      前台是 loginwindow（bundleID=com.apple.loginwindow）。bundleID 为 NULL
+      同判锁屏——保守，这个形态没在真机的前台出现过。
+    两路都采集并写进取证信息；结论不一致时以 Quartz 为准并注明。
+
     2026-12-06 实战：锁屏后被拉起的 Chrome 是无头实例（进程存活、AppleScript
     逻辑窗口可读，但真实窗口 0、无 CGS 连接、永远无法成为前台），saver 连续
-    popup_missing 熔断 0 落盘。解锁会话里前台永远是真实 bundled 应用
-    （Finder 兜底），不会出现 NULL 签名——与 ima_is_frontmost 共用同一条
-    免授权通道（osascript System Events 在 launchd 下被 TCC 拦，-25211）。
+    popup_missing 熔断 0 落盘。当晚最初认定的签名是「前台 ASN 的 bundleID
+    为 NULL」，实测是错的：-only 输出里的 [ NULL ] 应用名和 bundle path 只是
+    占位符，健康应用上同样出现，而 bundleID 那一行在锁屏时有值（loginwindow）。
+    按原签名，真锁屏时这里会判「未锁屏」放行。
 
     语义取舍：
-    - 前台 ASN 为空 / bundleID 为 NULL → True（窗口服务器给不出真实前台，
-      GUI 自动化必然不可用，宁可中止也不要一轮全熔断的空跑）；
-    - 检测通道任何异常（lsappinfo 缺失/超时/subprocess 行为偏差）→ False
-      （fail-open 保守照跑）。误拦的代价（丢整个时槽）大于误放的代价
-      （重演一轮锁屏熔断，熔断器本身会止损）。except Exception 与
-      wake_display 同理：本函数对调用方的承诺是「永不抛出」。
+    - 回落路径里「前台 ASN 为空（rc=0）」也判锁屏：窗口服务器给不出真实
+      前台，GUI 自动化不可用，宁可中止也不要一轮全熔断的空跑。这个前提
+      没有实测支撑，detail 因此带上原始输出，判错时日志里看得见；
+    - 检测通道任何异常 → False（fail-open 保守照跑）。误拦的代价（丢整个
+      时槽）大于误放的代价（重演一轮锁屏熔断，熔断器本身会止损）。
+      「异常」包括 lsappinfo 非零退出：它不抛异常、stdout 为空，不查退出码
+      就会落进「空 ASN」分支被当成锁屏——通道系统性退化时每个时槽都会
+      静默中止。Quartz 可用时 lsappinfo 的异常只留痕、不改变结论。
+    环境再差本函数也不抛出；但只吞环境异常，检测逻辑自身的编程错误照常
+    暴露，不做静默 no-op。
     """
-    wake_display()
-    try:
-        asn = subprocess.run(["lsappinfo", "front"], capture_output=True,
-                             text=True, timeout=5).stdout.strip()
-        if not asn:
-            return True
-        info = subprocess.run(
-            ["lsappinfo", "info", "-only", "bundleID", asn],
-            capture_output=True, text=True, timeout=5,
-        ).stdout
-        return re.search(r'bundleID="([^"]+)"', info) is None
-    except Exception:
-        return False
+    wake_note = "" if wake_display() else "；wake_display 失败"
+    quartz_locked, quartz_err = _quartz_screen_is_locked()
+    kind, bundle_id, evidence = _front_app()
+    if kind == "error":
+        if quartz_locked is None:
+            return False, False, f"{evidence}；{quartz_err}" + wake_note
+        return (quartz_locked, True,
+                f"Quartz {SESSION_LOCKED_KEY}={quartz_locked}；"
+                f"lsappinfo 通道异常（{evidence}）" + wake_note)
+    ls_locked = kind == "null" or bundle_id == LOCK_SCREEN_BUNDLE_ID
+    if quartz_locked is None:
+        return ls_locked, True, f"{evidence}；{quartz_err}" + wake_note
+    detail = f"Quartz {SESSION_LOCKED_KEY}={quartz_locked}；{evidence}"
+    if ls_locked != quartz_locked:
+        detail += "（Quartz 与 lsappinfo 结论不一致，以 Quartz 为准）"
+    return quartz_locked, True, detail + wake_note
 
 
 def is_daemon_running() -> bool:

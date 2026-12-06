@@ -77,14 +77,15 @@ def _quiet_app_cleanup(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _assume_unlocked_screen(monkeypatch):
-    """main() 入口锁屏预检（is_screen_locked）测试一律返回未锁屏。
+    """main() 入口锁屏预检（screen_lock_status）测试一律报「确认未锁屏」。
 
     背景：不 patch 的话，main() 类测试会走真实 caffeinate/lsappinfo 通道
     （拖慢且依赖环境——锁屏状态下跑测试套件会让全部 main() 用例误判中止）。
     锁屏预检自身的测试在 test_lock_screen_precheck.py，用例内显式覆盖本默认值。
     """
     mod = importlib.import_module("ima_incremental_update")
-    monkeypatch.setattr(mod, "is_screen_locked", lambda: False)
+    monkeypatch.setattr(mod, "screen_lock_status",
+                        lambda: (False, True, "conftest 默认：未锁屏"))
 
 
 @pytest.fixture(autouse=True)

@@ -40,6 +40,7 @@ from ima_common import (
     save_snapshot_and_report_drift,
     get_ima_main_window, ensure_appnap_disabled,
     get_save_wall_cooldown_remaining, RESULT_PREFIX,
+    is_screen_locked,
 )
 
 # 提取器子进程总预算（秒）：到点强杀（threading.Timer），防止病态场景拖穿夜窗
@@ -1444,6 +1445,19 @@ def main():
     log(f"知识库: {', '.join(kbs)}")
     log(f"模式: {'预览' if args.dry_run else '正式'}")
     log(f"保存到 Obsidian: {'否' if args.no_save else '是'}")
+
+    # 锁屏预检（2026-12-06 实战：锁屏时 saver 连续 popup_missing 熔断 0 落盘，
+    # IMA 也无法真正前台渲染）。先 caffeinate -u 点亮（熄屏未锁场景唤醒后可
+    # 继续），再查前台 ASN 的 bundleID：NULL = 锁屏签名，本轮立即中止——此时
+    # 连 cua-driver/IMA 都不该拉起（无头拉起的应用要么不渲染、要么把后续轮次
+    # 的环境搞脏）。dry-run 会激活/拉起 IMA，同样受闸。中止不写运行状态文件
+    # （write_run_state 只归真实跑完的轮次），17:10 兜底槽照常按「今天还没
+    # 真实运行」逻辑补跑——16:10 锁屏中止、17:10 解锁后能自然接上。
+    if is_screen_locked():
+        log("🚫 疑似锁屏（前台应用无 bundleID）——UI 自动化前提失效，本轮中止；"
+            "解锁后可手动重跑，或等待下一时槽")
+        return
+    log("✅ 锁屏预检通过")
 
     # 确保 cua-driver daemon 运行
     if not args.dry_run:

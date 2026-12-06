@@ -304,6 +304,56 @@ def ima_is_frontmost() -> bool:
         return False
 
 
+def wake_display(seconds: int = 5) -> bool:
+    """点亮显示器（caffeinate -u 用户活动断言；已亮时无副作用）。
+
+    熄屏（未锁）场景点亮后 GUI 会话即可用；锁屏场景点亮只为让锁屏
+    预检的检测环境确定（断言顺带覆盖到调度侧 caffeinate -d 接管前的空窗）。
+    失败不致命——返回 False 由调用方继续走检测，检测自身有 fail-open。
+    except Exception 而非窄元组：检测在任何环境下都只能是尽力而为
+    （二进制缺失/超时/测试替身的 subprocess 行为偏差都不该炸调用方）。
+    """
+    try:
+        subprocess.run(["caffeinate", "-u", "-t", str(seconds)],
+                       capture_output=True, timeout=seconds + 5)
+        return True
+    except Exception:
+        return False
+
+
+def is_screen_locked() -> bool:
+    """锁屏/熄屏导致 GUI 自动化不可用的检测（调度侧前置闸）。
+
+    锁屏签名：lsappinfo front 返回 ASN，但 bundleID 解析不到（[ NULL ]）。
+    2026-12-06 实战：锁屏后被拉起的 Chrome 是无头实例（进程存活、AppleScript
+    逻辑窗口可读，但真实窗口 0、无 CGS 连接、永远无法成为前台），saver 连续
+    popup_missing 熔断 0 落盘。解锁会话里前台永远是真实 bundled 应用
+    （Finder 兜底），不会出现 NULL 签名——与 ima_is_frontmost 共用同一条
+    免授权通道（osascript System Events 在 launchd 下被 TCC 拦，-25211）。
+
+    语义取舍：
+    - 前台 ASN 为空 / bundleID 为 NULL → True（窗口服务器给不出真实前台，
+      GUI 自动化必然不可用，宁可中止也不要一轮全熔断的空跑）；
+    - 检测通道任何异常（lsappinfo 缺失/超时/subprocess 行为偏差）→ False
+      （fail-open 保守照跑）。误拦的代价（丢整个时槽）大于误放的代价
+      （重演一轮锁屏熔断，熔断器本身会止损）。except Exception 与
+      wake_display 同理：本函数对调用方的承诺是「永不抛出」。
+    """
+    wake_display()
+    try:
+        asn = subprocess.run(["lsappinfo", "front"], capture_output=True,
+                             text=True, timeout=5).stdout.strip()
+        if not asn:
+            return True
+        info = subprocess.run(
+            ["lsappinfo", "info", "-only", "bundleID", asn],
+            capture_output=True, text=True, timeout=5,
+        ).stdout
+        return re.search(r'bundleID="([^"]+)"', info) is None
+    except Exception:
+        return False
+
+
 def is_daemon_running() -> bool:
     """检查 cua-driver daemon 是否在运行"""
     try:

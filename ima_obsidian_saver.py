@@ -39,6 +39,7 @@ from contextlib import closing
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Optional, Set
+from urllib.parse import quote
 
 import warnings
 
@@ -117,6 +118,9 @@ EMPTY_CLIP_BODY_MIN_CHARS = 100
 # 短笔记可命中宽判据（防认领）但不会命中严判据（防误删，评审 I-1）
 EMPTY_CLIP_TEMPLATE_KEYS = ("title", "source", "author", "published", "created",
                             "description", "tags")
+# 对账「疑似空壳」的文件大小上限（字节）：生产空壳实测 70B，正常剪藏不可能这么小
+# （<200B 即垃圾，SAVER.md §3.2）。提为常量防文档与代码漂移（复查 Minor-5）
+VERIFY_SHELL_MAX_BYTES = 200
 # --verify-content 对账窗口：只查近期已存文章（全量回溯无必要且拖慢）
 VERIFY_CONTENT_WINDOW_DAYS = 30
 
@@ -1592,10 +1596,13 @@ _YAML_EMPTY_SCALARS = ("null", "Null", "NULL", "~", ">", ">-", ">+", "|", "|-", 
 def _yaml_scalar_empty(raw: str) -> bool:
     """YAML 标量是否语义为空：裸空 / 成对引号包空 / null|~|块标量指示符。
 
-    评审 M-1：旧正则 `["\\']?\\S` 会把 `source: ""` 的闭合引号当内容，漏报空壳。"""
+    评审 M-1：旧正则 `["\\']?\\S` 会把 `source: ""` 的闭合引号当内容，漏报空壳。
+    引号内的值视为显式字符串，引号内全空才算空（复查 Minor-6：`"null"` 是字面
+    字符串不是 YAML null——误判方向也是失败安全：只跳认领/严判据，不动文件）。
+    """
     v = raw.strip()
     if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
-        v = v[1:-1].strip()
+        return v[1:-1].strip() == ""
     return v == "" or v in _YAML_EMPTY_SCALARS
 
 
@@ -1646,6 +1653,19 @@ def _empty_clip_shell_strict(txt: str) -> bool:
     return all(_yaml_scalar_empty(values[k]) for k in EMPTY_CLIP_TEMPLATE_KEYS)
 
 
+# 守卫打印去重（单次 run 内）：歧义分支的守卫在落盘轮询里逐迭代重跑（~16 次/轮），
+# 同一文件不去重会把「疑似空壳跳过认领」刷屏 30+ 行（复查 Minor-3）。跨 run 因进程
+# 重启不持久化，与 _DEBUG_BODY_LEN_SEEN 同设计选择。
+_SHELL_GUARD_REPORTED: Set[str] = set()
+
+
+def _print_shell_guard_once(name: str, line: str) -> None:
+    """同一文件名的守卫处置/跳过说明每次 run 只打印一次；行为（返回值）不受影响。"""
+    if name not in _SHELL_GUARD_REPORTED:
+        _SHELL_GUARD_REPORTED.add(name)
+        print(line)
+
+
 def _block_if_empty_clip_shell(md_file: Path) -> bool:
     """空壳守卫：宽判据命中 → 阻止认领（返回 True）；严判据命中 → 另移入 vault
     .trash 并置 _SHELL_CLIP_REMOVED（save_one_article 终局按 empty_clip 失败 +
@@ -1666,7 +1686,8 @@ def _block_if_empty_clip_shell(md_file: Path) -> bool:
     if not _empty_clip_shell_hit(txt):
         return False
     if not _empty_clip_shell_strict(txt):
-        print(f"    ⚠️ 疑似空壳但模板七键不全（防误删不处置），本轮跳过认领: {md_file.name[:50]}")
+        _print_shell_guard_once(md_file.name,
+            f"    ⚠️ 疑似空壳但模板七键不全（防误删不处置），本轮跳过认领: {md_file.name[:50]}")
         return True
     global _SHELL_CLIP_REMOVED
     trash = VAULT_DIR / ".trash"
@@ -1674,11 +1695,13 @@ def _block_if_empty_clip_shell(md_file: Path) -> bool:
         trash.mkdir(exist_ok=True)
         dst = _non_conflicting_path(trash / md_file.name, md_file)
         md_file.rename(dst)
-        print(f"    ⚠️ 空壳剪藏（frontmatter 全空、正文未写入）：已移入 .trash {md_file.name[:50]}")
+        _print_shell_guard_once(md_file.name,
+            f"    ⚠️ 空壳剪藏（frontmatter 全空、正文未写入）：已移入 .trash {md_file.name[:50]}")
     except OSError as e:
         # 摘除失败：文件留在原地（60s 后自然滑出认领窗口），但本篇必须按 empty_clip
         # 失败待重试，绝不能把已知空壳认领进 KB
-        print(f"    ⚠️ 空壳剪藏移入 .trash 失败（{e}），本轮不认领: {md_file.name[:50]}")
+        _print_shell_guard_once(md_file.name,
+            f"    ⚠️ 空壳剪藏移入 .trash 失败（{e}），本轮不认领: {md_file.name[:50]}")
     _SHELL_CLIP_REMOVED = True
     return True
 
@@ -1779,7 +1802,8 @@ def find_and_rename_in_vault(
     existing_files: set of (Path, mtime) tuples captured before opening article
     target_folder: 目标文件夹名称（如 "AI"），如果为 None 则保持在原位置
     require_stable: True 时认领前用 _file_write_settled 双采样确认写盘完成，
-      半成品文件本轮跳过由外层轮询重试（save_one_article 传入；reclaim 等其他调用方不传保持旧行为）
+      半成品文件本轮跳过由外层轮询重试（唯一调用方 _poll_for_clip 传 True，
+      空壳守卫的歧义分支同样先验稳态）
 
     返回 (renamed: bool, actual_date_used: Optional[str])：
       - renamed=True 时 actual_date_used 是实际用于命名的日期
@@ -1869,11 +1893,20 @@ def find_and_rename_in_vault(
     if new_files:
         if len(new_files) > 1:
             # 歧义新文件中的空壳仍要处置：否则滞留 vault 永不清理（认领路径只跳过
-            # 不删除）；摘壳后下一轮轮询若只剩一个新文件即可正常认领
-            acted = [f.name[:40] for f, _ in new_files if _block_if_empty_clip_shell(f)]
-            if acted:
+            # 不删除）；摘壳后下一轮轮询若只剩一个新文件即可正常认领。
+            # 稳态防护与另两个认领分支同构（复查 Minor-1）：守卫读文件、严判据命中
+            # 还会移 .trash，半成品先跳过守卫，下轮轮询再看。
+            reported_before = len(_SHELL_GUARD_REPORTED)
+            acted = []
+            for f, _ in new_files:
+                if require_stable and not _file_write_settled(f):
+                    continue  # 仍在写盘：本轮不守卫不认领，下轮再看
+                if _block_if_empty_clip_shell(f):
+                    acted.append(f.name[:40])
+            # 去重后「见上行」只在真有新说明时才带出（复查 Minor-3），否则纯重复
+            if acted and len(_SHELL_GUARD_REPORTED) > reported_before:
                 print(f"    ⚠️ 新文件中处置 {len(acted)} 个空壳/疑似空壳（见上行），其余仍不自动认领")
-            else:
+            elif not acted:
                 print(f"    ⚠️  发现 {len(new_files)} 个新文件，无法确定本文对应文件，跳过自动重命名")
             return False, None
         newest = new_files[0][0]
@@ -2121,11 +2154,16 @@ def verify_saved_content(days: int = VERIFY_CONTENT_WINDOW_DAYS) -> int:
     覆盖守卫管不到的两类静默丢失：文件落盘后被删除/移走（2026-12-08 id=4114：
     DB 已保存、全 vault 无文件），以及历史空壳残留。标题匹配用去符号 token 归一
     ——文件名中 |"/: 等已净化为 -，朴素子串匹配会把合法文件误报为缺失。
+    只读连接（mode=ro）：报告式只打印，不改 DB、缺库也不创建空文件。
     返回异常文章数；DB 不可读返回 -1（main 映射为退出码 2，评审 M-6）。
     """
     cutoff = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%S")
     try:
-        with closing(sqlite3.connect(DB_FILE)) as con:
+        # 只读连接（复查 Minor-2）：裸 connect 在 DB 缺失时会静默创建 0 字节空库
+        # 文件，与 --verify-content「不改 DB」的承诺相悖；mode=ro 缺库直接报错
+        # 走下方对账未能执行分支。quote 处理路径中的空格/#/? 等特殊字符。
+        uri = f"file:{quote(str(DB_FILE))}?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True)) as con:
             rows = con.execute(
                 "SELECT id, title, knowledge_base FROM articles "
                 "WHERE obsidian_saved=1 AND obsidian_saved_at >= ? "
@@ -2164,7 +2202,7 @@ def verify_saved_content(days: int = VERIFY_CONTENT_WINDOW_DAYS) -> int:
         cands = [size for tok_, _, size in index if tok_ and (t in tok_ or tok_ in t)]
         if not cands:
             anomalies.append((id_, kb, title, "文件缺失"))
-        elif max(cands) < 200:
+        elif max(cands) < VERIFY_SHELL_MAX_BYTES:
             anomalies.append((id_, kb, title, f"疑似空壳（最大同名文件 {max(cands)}B）"))
 
     print(f"\n对账：最近 {days} 天已保存文章 × vault 文件完整性（{len(rows)} 篇）")

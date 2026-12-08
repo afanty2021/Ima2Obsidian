@@ -12,6 +12,7 @@ vault 无正文」静默丢内容（2026-05 起生产至少 10 篇，2026-12-08 
 - reclaim_clippings 同样加宽判据检查（I-2：按标题认领的旁路）。
 --verify-content 为报告式对账兜底，覆盖「文件落盘后消失」这一守卫管不到的场景。
 """
+import inspect
 import pathlib
 import sqlite3
 from datetime import datetime, timedelta
@@ -35,8 +36,10 @@ def _normal_txt() -> str:
 @pytest.fixture(autouse=True)
 def _reset_shell_flag():
     saver._SHELL_CLIP_REMOVED = False
+    saver._SHELL_GUARD_REPORTED.clear()  # 打印去重集合逐用例清空，各用例独立成 run
     yield
     saver._SHELL_CLIP_REMOVED = False
+    saver._SHELL_GUARD_REPORTED.clear()
 
 
 def _make_vault(tmp_path, monkeypatch):
@@ -88,6 +91,13 @@ class TestEmptyClipShellHit:
     def test_crlf_shell_still_hits(self):
         assert saver._empty_clip_shell_hit(SHELL_TXT.replace("\n", "\r\n")) is True
 
+    def test_quoted_null_string_counts_as_filled(self):
+        """复查 Minor-6：引号包住的 "null" 是显式字符串不是 YAML null → 宽判据不命中"""
+        txt = SHELL_TXT.replace("source:\n", 'source: "null"\n')
+        assert saver._yaml_scalar_empty('"null"') is False
+        assert saver._yaml_scalar_empty("'null'") is False
+        assert saver._empty_clip_shell_hit(txt) is False  # source 有值 → 按正常认领
+
 
 class TestShellStrict:
     """严判据（物理处置前置）：模板七键齐备且值全空才允许移 .trash（评审 I-1）"""
@@ -110,6 +120,11 @@ class TestShellStrict:
     def test_real_clip_not_strict(self):
         assert saver._empty_clip_shell_strict(_normal_txt()) is False
 
+    def test_quoted_null_source_not_strict(self):
+        """复查 Minor-6：source: "null" 有值 → 七键不全空，不物理处置"""
+        txt = SHELL_TXT.replace("source:\n", 'source: "null"\n')
+        assert saver._empty_clip_shell_strict(txt) is False
+
 
 class TestFindAndRenameShellGuard:
     def test_new_file_branch_removes_shell(self, tmp_path, monkeypatch):
@@ -123,7 +138,7 @@ class TestFindAndRenameShellGuard:
             target_folder="AI", require_stable=True,
         )
         assert (renamed, date) == (False, None)
-        assert not shell.exists()  # 空壳被物理删除，不再滞留 vault
+        assert not shell.exists()  # 空壳已移入 .trash，不再滞留 vault
         assert saver._SHELL_CLIP_REMOVED is True
 
     def test_exact_match_branch_removes_shell(self, tmp_path, monkeypatch):
@@ -242,6 +257,33 @@ class TestShellGuardWideVsStrict:
         assert renamed is False
         assert shell.exists()                      # 留在原地（60s 后滑出认领窗口）
         assert saver._SHELL_CLIP_REMOVED is True   # 但必须按 empty_clip 失败待重试
+
+    def test_ambiguity_branch_settles_before_guard(self):
+        """复查 Minor-1：歧义分支守卫前也有 _file_write_settled 稳态防护（另两分支同构）"""
+        src = inspect.getsource(saver.find_and_rename_in_vault)
+        amb = src[src.index("len(new_files) > 1"):]
+        amb = amb[:amb.index("newest = new_files")]
+        assert "_file_write_settled" in amb
+        assert amb.index("_file_write_settled") < amb.index("_block_if_empty_clip_shell")
+
+    def test_ambiguity_skip_print_reported_once_per_run(self, tmp_path, monkeypatch, capsys):
+        """复查 Minor-3：歧义宽判据文件逐轮轮询重跑守卫，跳过说明只打印一次（防刷屏）；
+        「新文件中处置 N 个」摘要同样只在首轮带出。行为不受影响：每轮都跳过认领。"""
+        _, clippings = _make_vault(tmp_path, monkeypatch)
+        note = clippings / "歧义疑似壳随手记.md"
+        note.write_text("---\ntags: []\n---\n" + "记" * 40, encoding="utf-8")
+        other = clippings / "与标题毫无交集的另一段正文片段丙.md"
+        other.write_text(_normal_txt(), encoding="utf-8")
+        for _ in range(3):  # 模拟 3 轮落盘轮询
+            renamed, _ = saver.find_and_rename_in_vault(
+                LONG_TITLE, "260101", existing_files=set(),
+                target_folder="AI", require_stable=True,
+            )
+            assert renamed is False
+        out = capsys.readouterr().out
+        assert out.count("疑似空壳但模板七键不全") == 1
+        assert out.count("新文件中处置") == 1
+        assert note.exists()  # 只跳认领，文件绝不动
 
 
 class TestSaveOneArticleEmptyClip:
@@ -476,6 +518,20 @@ class TestVerifySavedContent:
         _make_vault(tmp_path, monkeypatch)
         monkeypatch.setattr(saver, "DB_FILE", str(tmp_path / "nonexistent" / "x.db"))
         assert saver.verify_saved_content() == -1
+
+    def test_missing_db_not_created_by_verify(self, tmp_path, monkeypatch):
+        """复查 Minor-2：对账用只读连接（mode=ro），DB 缺失时报对账未能执行且
+        绝不创建空库文件（旧实现裸 connect 会留下 0 字节文件）"""
+        _make_vault(tmp_path, monkeypatch)
+        db = tmp_path / "nope.sqlite3"
+        monkeypatch.setattr(saver, "DB_FILE", str(db))
+        assert saver.verify_saved_content() == -1
+        assert not db.exists()
+
+    def test_shell_size_threshold_is_named_constant(self):
+        """复查 Minor-5：200B 阈值提为常量，防文档（SAVER.md §3.2）与代码漂移"""
+        assert saver.VERIFY_SHELL_MAX_BYTES == 200
+        assert "VERIFY_SHELL_MAX_BYTES" in inspect.getsource(saver.verify_saved_content)
 
     def test_empty_title_reported_not_anomaly(self, tmp_path, monkeypatch, capsys):
         """M-6：空标题文章显式报告跳过，不算异常也不静默"""

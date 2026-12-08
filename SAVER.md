@@ -78,6 +78,7 @@
 --browser <浏览器>     # chrome/edge/safari
 --mode <模式>          # quick/clipper
 --des <文件夹>         # 目标文件夹名称
+--verify-content      # 对账模式：报告缺失/空壳文件（不保存、不改 DB；退出码 0=干净 1=有异常 2=DB 不可读）
 ```
 
 ---
@@ -124,7 +125,21 @@
 
 ### 3. 同签名熔断（`ConsecutiveFailureBreaker`，阈值 3）
 
-同一失败签名连续 3 次说明是系统性环境故障而非单篇问题（扩展被禁用/输入法拦截/击键被 TCC 丢弃），熔断剩余批次并按签名打印排查指引——2026-08 曾一天 94 篇 × ~90s 全失败空转 1.5 小时。签名：`popup_missing`（命令层未响应）/ `file_not_found`（触发成功但未落盘）/ `verify_page_stuck`（验证墙，走专项熔断）/ `exception`。成功或 deleted 重置计数。
+同一失败签名连续 3 次说明是系统性环境故障而非单篇问题（扩展被禁用/输入法拦截/击键被 TCC 丢弃），熔断剩余批次并按签名打印排查指引——2026-08 曾一天 94 篇 × ~90s 全失败空转 1.5 小时。签名：`popup_missing`（命令层未响应）/ `file_not_found`（触发成功但未落盘）/ `empty_clip`（落盘为空壳，见下节）/ `verify_page_stuck`（验证墙，走专项熔断）/ `exception`。成功或 deleted 重置计数。
+
+### 3.2 空壳剪藏守卫（empty_clip，2026-12-08；同日评审收口宽严分离）
+
+**故障**：Web Clipper 偶发内容负载丢失，落一个模板渲染后全空的 .md（生产实测 70B：frontmatter 七字段全空、无正文）。它与「半成品」是两种失败——`_file_write_settled` 的 size+mtime 双采样防的是写一半，防不了「完整写入但内容为空」，于是空壳被正常认领改名并 `mark_saved`，形成「DB 已保存、vault 无正文」的**静默丢内容**（2026-05 起生产至少 10 篇，2026-12-08 一次性清理 7+3 篇；落点可在 vault 根目录/Clippings/KB 文件夹，与 quick/clipper 模式无关，间歇后首篇显著聚集）。
+
+**宽严分离**（评审 I-1：宽判据会命中「无 source 键 + 短正文」的用户手写笔记形状，物理处置必须另设门槛）：
+
+- **宽判据**（`_empty_clip_shell_hit`，只决定「不认领」）：frontmatter `source` 语义为空（裸空 / 成对引号包空 / null / ~ / 块指示符；剥 BOM 后匹配）**且** 剥 frontmatter 后正文 <100 字（`EMPTY_CLIP_BODY_MIN_CHARS`）→ 本轮跳过认领（真文件可能晚到），**绝不动文件**。
+- **严判据**（`_empty_clip_shell_strict`，物理处置前置）：Web Clipper 模板七键（`EMPTY_CLIP_TEMPLATE_KEYS`）齐备且值全空。生产 70B 空壳必命中；用户手写短笔记 / 半壳（title 有值）不命中。
+- **处置**（`_block_if_empty_clip_shell`）：严判据命中 → 移入 vault `.trash`（Obsidian 删除文件的默认去处；认领扫描与 `--verify-content` 都不看它）并置旗标；**移动失败也置旗标并继续阻止认领**，绝不回落成认领改名（评审 M-3）。三条认领分支（标题精确匹配 / 唯一新文件 / 歧义新文件）全覆盖，歧义中的空壳也处置（防滞留）。
+- **失败归因与就地重试**（评审 I-3：空壳多发生在运行间歇后的首剪，等下一时槽大概率还是首剪）：终局未认领且旗标为真 → 签名 `empty_clip`（参与 §3 同签名熔断）+ **就地重试一次**（页面还开着，重新触发剪藏 + 一轮完整轮询；重试用新快照，防两次触发产物互成歧义）。重试成功 → 正常 saved；仍失败 → 文章保持未保存下轮自动重试；重试时弹窗未出现 → 归因 `popup_missing`。
+- **reclaim 旁路**（评审 I-2）：`reclaim_clippings.py` 按「文件名=标题」认领并标 saved，晚到空壳（saver 轮询窗口外落盘）会从这里绕过守卫——reclaim 已加同样的宽判据检查：空壳一律不回收、留 Clippings 并打印，计入 `RECLAIM_RESULT` 的 `shell_skipped`。
+
+**对账兜底**（守卫管不到「落盘后被删/移走」的场景，如 2026-12-08 id=4114）：`--verify-content` 报告式检查窗口期（默认 30 天，`VERIFY_CONTENT_WINDOW_DAYS`）内已存文章的 vault 文件——缺失或 <200B 即报告并给出重置 SQL，不改 DB。**退出码：0=干净，1=有异常，2=DB 不可读**（对账未能执行不得冒充「干净」，评审 M-6）。标题匹配用去符号 token 归一（文件名中 `|"/:` 已净化为 `-`，朴素子串匹配会误报）。
 
 ### 3.5 保存节流三件套（2026-09-27 滑块墙事故后）
 

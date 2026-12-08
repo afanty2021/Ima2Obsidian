@@ -28,6 +28,7 @@ from ima_common import now_saved_at
 from ima_obsidian_saver import (
     DB_FILE, VAULT_DIR, CLIPPINGS_DIR,
     sanitize_filename, extract_date_from_content,
+    _empty_clip_shell_hit,
 )
 
 
@@ -162,6 +163,7 @@ def main():
         print("=" * 60)
 
         matched, no_match, no_folder, conflict = [], [], [], []
+        shell_skipped = []  # 空壳剪藏：正文从未落盘，回收=把「无正文」标成已保存（评审 I-2）
         claimed_article_ids = set()  # 一篇文章只回收一次
 
         for f in clip_files:
@@ -212,6 +214,15 @@ def main():
                 content = f.read_text(encoding="utf-8", errors="ignore")
             except OSError:
                 content = ""
+            if _empty_clip_shell_hit(content):
+                # 评审 I-2：reclaim 按「文件名=标题」认领并标 saved，正是空壳事故的
+                # 旁路——晚到空壳（saver 轮询窗口外落盘）会从这里绕过守卫。空壳留在
+                # Clippings 不回收、不删除（reclaim 的 charter 是保守留孤儿），打印
+                # 供运维清理。
+                shell_skipped.append(f)
+                print(f"  {'→' if args.apply else '[DRY]'} ⛔ 空壳剪藏（source 空 + 正文 <100 字），"
+                      f"不回收: {f.name[:46]}")
+                continue
             content_date = extract_date_from_content(content)
             date_str = content_date or mtime_yymmd(f)  # 文件命名用（任意可用日期）
             target_name = f"{date_str} {sanitize_filename(title or '')}.md"
@@ -330,6 +341,7 @@ def main():
     print(f"匹配但 KB 无对应文件夹（保留）: {len(no_folder)}")
     print(f"目标已存在，跳过避免覆盖: {len(conflict)}")
     print(f"批量错乱副本跳过（md5 去重）: {len(batch_corrupt_skipped)}")
+    print(f"空壳剪藏跳过（source 空 + 正文 <100 字，留 Clippings）: {len(shell_skipped)}")
     if args.apply:
         print(f"实际移动文件: {moved} | 标记已保存: {marked}")
         # dead-letter 汇总：commit/异常回滚时若有 rename 也失败，必须明确提示
@@ -347,6 +359,7 @@ def main():
         "no_match": len(no_match), "no_folder": len(no_folder),
         "conflict": len(conflict),
         "batch_corrupt_skipped": len(batch_corrupt_skipped),
+        "shell_skipped": len(shell_skipped),
         "rollback_failures": [(str(d), str(s), str(e)) for d, s, e in rollback_failures],
         "aborted": aborted_reason,
     }

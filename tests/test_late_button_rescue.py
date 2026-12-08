@@ -53,7 +53,11 @@ class TestLateButtonRescue:
 
     def test_rescue_reuses_full_poll_budget(self):
         # 补点后是完整一轮 WAIT_CLIP_TOTAL 轮询，不是一次性探测
+        # （轮询循环已抽到 _poll_for_clip 共享：首触发/补点/空壳重试同一实现，
+        # 这里同时钉住「helper 是完整轮询」与「补点分支确实走 helper」）
+        poll_src = inspect.getsource(saver._poll_for_clip)
+        assert "WAIT_CLIP_TOTAL" in poll_src
+        assert "find_and_rename_in_vault" in poll_src
         src = inspect.getsource(saver.save_one_article)
         rescue = src[src.index("_reprobe_add_button()"):]
-        assert "WAIT_CLIP_TOTAL" in rescue
-        assert "find_and_rename_in_vault" in rescue
+        assert "_poll_for_clip" in rescue

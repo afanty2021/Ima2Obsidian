@@ -34,8 +34,9 @@ import sqlite3
 import subprocess
 import sys
 import time
+import unicodedata
 from contextlib import closing
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Optional, Set
 
@@ -106,6 +107,18 @@ WAIT_AX_BUTTONS = 30.0      # 弹窗 AX 按钮就绪等待：Chromium 每轮首�
 WAIT_AX_BUTTONS_POLL = 0.5  # AX 按钮轮询间隔
 CONSECUTIVE_FAIL_ABORT = 3  # 同签名连续失败熔断阈值（跳过剩余批次，避免整批空转）
 VERIFY_WALL_ABORT_THRESHOLD = 2  # verify_page_stuck 达此次数判定风控墙活跃，熔断并写冷却
+
+# 空壳剪藏判定阈值：剥 frontmatter 后正文少于此且 source 为空 → 空壳（Web Clipper
+# 偶发负载丢失，落一个模板渲染后全空的 .md，合法微信短文不可能触发——正文含
+# 标题/作者/时间元数据，且 source 恒有值）
+EMPTY_CLIP_BODY_MIN_CHARS = 100
+# Web Clipper 模板七键（2026-12-08 生产 70B 空壳逐字节样本）。**严判据**要求七键
+# 齐备且值全空才允许物理处置（移 .trash）——「无 source 键 + 短正文」的用户手写
+# 短笔记可命中宽判据（防认领）但不会命中严判据（防误删，评审 I-1）
+EMPTY_CLIP_TEMPLATE_KEYS = ("title", "source", "author", "published", "created",
+                            "description", "tags")
+# --verify-content 对账窗口：只查近期已存文章（全量回溯无必要且拖慢）
+VERIFY_CONTENT_WINDOW_DAYS = 30
 
 # 每轮保存上限（防积压爆发触发微信风控）：2026-09-27 一次补 3 天积压连开 ~29 个
 # 文章页触发滑块墙（32 次验证页、16 存 3）。正常日每库新增 1-3 篇远碰不到上限；
@@ -645,8 +658,14 @@ def trigger_clipper_and_save(mods: list):
 # 最近一次失败签名（save_one_article 各失败路径写入，主循环熔断读取）：
 #   popup_missing  = 剪藏器弹窗未出现（快捷键/扩展/击键送达问题）
 #   file_not_found = 触发成功但 Vault 未落盘（Obsidian/Clipper 连接问题）
+#   empty_clip     = 落盘为空壳（frontmatter 全空、正文未写入，Web Clipper 偶发负载丢失）
 #   exception      = 未预期异常（main 的 except 分支写入）
 _LAST_FAILURE_SIGNATURE = "unknown"
+
+# 守卫摘除空壳剪藏后置 True（save_one_article 据此：失败签名归为 empty_clip 而非
+# file_not_found，并就地重试一次。每篇处理前重置。全局旗标是因为 find_and_rename
+# 的二元组返回契约被 tests 与文档引用，不动契约）
+_SHELL_CLIP_REMOVED = False
 
 # 最近一次 clipper 弹窗句柄（trigger_clipper_with_receipt 在案，晚到按钮补点用；
 # 每次触发前重置，quick 模式/非 Chrome 路径恒为 None）
@@ -857,6 +876,12 @@ def _print_failure_remediation(signature):
         "file_not_found": (
             "保存动作已触发但 Vault 未落盘 → 检查 Obsidian 是否运行并打开目标 Vault、\n"
             "      剪藏器弹窗 Settings 中 Vault 连接是否指向本机 Vault"
+        ),
+        "empty_clip": (
+            "剪藏落盘为空壳（frontmatter 全空、正文未写入，Web Clipper 偶发负载丢失）→\n"
+            "      本轮已就地重试一次，仍失败则文章保持未保存下轮自动重试；连续熔断说明\n"
+            "      扩展/Obsidian 组合持续异常：检查 Obsidian 是否打开目标 Vault、剪藏器\n"
+            "      Vault 连接与扩展版本（定时链路已固定 clipper 模式，可临时改 quick 对比）"
         ),
         "exception": "查看上方错误信息",
     }
@@ -1561,6 +1586,103 @@ def _is_verify_clipping(md_path: Path) -> bool:
     return sum(1 for k in VERIFY_CLIPPING_MARKERS if k in txt) >= 2
 
 
+_YAML_EMPTY_SCALARS = ("null", "Null", "NULL", "~", ">", ">-", ">+", "|", "|-", "|+")
+
+
+def _yaml_scalar_empty(raw: str) -> bool:
+    """YAML 标量是否语义为空：裸空 / 成对引号包空 / null|~|块标量指示符。
+
+    评审 M-1：旧正则 `["\\']?\\S` 会把 `source: ""` 的闭合引号当内容，漏报空壳。"""
+    v = raw.strip()
+    if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+        v = v[1:-1].strip()
+    return v == "" or v in _YAML_EMPTY_SCALARS
+
+
+def _empty_clip_shell_hit(txt: str) -> bool:
+    """空壳剪藏**宽判据**（只用于阻止认领，不用于物理处置）：frontmatter source
+    语义为空 且 剥 frontmatter 后正文过短。
+
+    Web Clipper 偶发在内容负载丢失时落一个模板渲染后全空的 .md（生产实测 70B：
+    title/source/author/published/created/description/tags 七字段全空、无正文）。
+    这类文件是「完整写入但内容为空」，能通过 _file_write_settled 稳态检查（它防的
+    是半成品），被认领改名后 mark_saved → 「DB 已保存、vault 无正文」静默丢内容
+    （2026-05 起生产至少 10 篇）。双条件都命中才判空壳：source 有值的合法短文
+    （正文含标题等元数据且剪藏恒带 source）不误伤。
+
+    评审 I-1：宽判据会命中「无 source 键 + 短正文」的用户手写笔记形状——所以
+    物理处置必须另过 _empty_clip_shell_strict 严判据，本函数只决定「本轮不认领」。
+    """
+    txt = txt.removeprefix("\ufeff")  # 评审 M-1：BOM 会让 ^--- 失配（实测漏报）
+    fm = re.match(r'^---\s*\n(.*?)\n---', txt, re.DOTALL)
+    if not fm:
+        return False
+    # 取 source 整行值交 _yaml_scalar_empty 判空（[ \t] 限键后同行空白：
+    # \s* 会跨行吃掉换行后匹配到下一字段首字符，把空 source 误判为有值）
+    m_src = re.search(r'^source:[ \t]*(.*)$', fm.group(1), re.MULTILINE)
+    source_empty = m_src is None or _yaml_scalar_empty(m_src.group(1))
+    body_text = txt[fm.end():]
+    return source_empty and len(body_text.strip()) < EMPTY_CLIP_BODY_MIN_CHARS
+
+
+def _empty_clip_shell_strict(txt: str) -> bool:
+    """空壳剪藏**严判据**（物理处置的前置条件）：Web Clipper 模板七键齐备且值全空。
+
+    调用前宽判据（_empty_clip_shell_hit）必已命中；本函数把「用户手写的无 source
+    短笔记」「半壳（title 有值余全空）」排除在物理处置之外（评审 I-1）。生产 70B
+    空壳七键全空必命中；正常剪藏任意一键有值即不命中。
+    """
+    txt = txt.removeprefix("\ufeff")
+    fm = re.match(r'^---\s*\n(.*?)\n---', txt, re.DOTALL)
+    if not fm:
+        return False
+    values = {}
+    for line in fm.group(1).splitlines():
+        m_key = re.match(r'^([A-Za-z][\w-]*)[ \t]*:(.*)$', line)
+        if m_key and m_key.group(1) not in values:
+            values[m_key.group(1)] = m_key.group(2)
+    if not all(k in values for k in EMPTY_CLIP_TEMPLATE_KEYS):
+        return False
+    return all(_yaml_scalar_empty(values[k]) for k in EMPTY_CLIP_TEMPLATE_KEYS)
+
+
+def _block_if_empty_clip_shell(md_file: Path) -> bool:
+    """空壳守卫：宽判据命中 → 阻止认领（返回 True）；严判据命中 → 另移入 vault
+    .trash 并置 _SHELL_CLIP_REMOVED（save_one_article 终局按 empty_clip 失败 +
+    就地重试一次）。OSError（读失败）→ False，按非空壳走正常认领。
+
+    评审 I-1/M-3 收口：
+    - 宽严分离——宽判据会命中「无 source 键 + 短正文」的用户手写笔记，那种文件
+      只跳过认领（60s 认领窗口自然过期，不影响后续轮询），绝不动文件；
+    - 物理处置改移 .trash（Obsidian 删除文件的默认去处；认领扫描与
+      --verify-content 都不看 .trash），不再 unlink；
+    - 移动失败也置旗标并阻止认领——绝不回落成认领改名（旧行为会 mark_saved，
+      正是守卫要防的「DB 已保存、vault 无正文」）。
+    """
+    try:
+        txt = md_file.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+    if not _empty_clip_shell_hit(txt):
+        return False
+    if not _empty_clip_shell_strict(txt):
+        print(f"    ⚠️ 疑似空壳但模板七键不全（防误删不处置），本轮跳过认领: {md_file.name[:50]}")
+        return True
+    global _SHELL_CLIP_REMOVED
+    trash = VAULT_DIR / ".trash"
+    try:
+        trash.mkdir(exist_ok=True)
+        dst = _non_conflicting_path(trash / md_file.name, md_file)
+        md_file.rename(dst)
+        print(f"    ⚠️ 空壳剪藏（frontmatter 全空、正文未写入）：已移入 .trash {md_file.name[:50]}")
+    except OSError as e:
+        # 摘除失败：文件留在原地（60s 后自然滑出认领窗口），但本篇必须按 empty_clip
+        # 失败待重试，绝不能把已知空壳认领进 KB
+        print(f"    ⚠️ 空壳剪藏移入 .trash 失败（{e}），本轮不认领: {md_file.name[:50]}")
+    _SHELL_CLIP_REMOVED = True
+    return True
+
+
 def _purge_new_verify_clippings(existing_files: set) -> int:
     """认领失败后清理本轮新落盘的验证页剪藏垃圾（frontmatter title=微信公众平台）。
 
@@ -1586,6 +1708,60 @@ def _purge_new_verify_clippings(existing_files: set) -> int:
         except OSError:
             pass
     return purged
+
+
+def _snapshot_claimable_files() -> set:
+    """(Path, mtime) 快照，与 find_and_rename 的认领扫描同口径：
+    CLIPPINGS_DIR rglob（含畸形嵌套深处）+ VAULT_DIR 顶层 glob（不递归全 vault）。
+    从 save_one_article 抽出：空壳摘除后的就地重试（评审 I-3）需要重新快照，
+    防两次触发的产物互成歧义。"""
+    existing = set()
+    for d in [CLIPPINGS_DIR, VAULT_DIR]:
+        if d.exists():
+            # 与 find_and_rename 一致：CLIPPINGS_DIR 用 rglob，否则快照漏记深层文件，
+            # 轮询时会把旧的畸形目录文件误判为"新文件"而错认领。
+            matcher = d.rglob if d == CLIPPINGS_DIR else d.glob
+            for f in matcher("*.md"):
+                try:
+                    existing.add((f, os.path.getmtime(f)))
+                except OSError:
+                    pass
+    return existing
+
+
+def _fire_clipper(browser_app, mode, shortcut_mods) -> bool:
+    """按模式触发一次剪藏。False = clipper 弹窗未出现（popup_missing，调用方快速失败）。
+
+    从 save_one_article 抽出：空壳摘除后的就地重试（评审 I-3）需要再触发一次，
+    触发逻辑必须与首触发完全同构。"""
+    if mode == "quick":
+        print(f"    触发 quick_clip ({'+'.join(shortcut_mods)}+{QUICK_CLIP_KEY})...")
+        # 诊断（systematic-debugging 假设 A5）：打印当前前台应用，验证 launchd 跑时
+        # Chrome 是否真的获得焦点。预期：交互式跑 → 'Google Chrome'；launchd 跑若
+        # 返回其他值或 <empty>，则 A5 成立（GUI session 隔离）。
+        print(f"    [诊断] quick_clip 触发时前台应用={get_frontmost_app()!r}", flush=True)
+        trigger_quick_clip(shortcut_mods)
+        return True
+    print(f"    触发 clipper (Cmd+Shift+{CLIPPER_KEY})...")
+    if "Chrome" in browser_app:
+        return trigger_clipper_with_receipt()
+    trigger_clipper_and_save(shortcut_mods)
+    return True
+
+
+def _poll_for_clip(title, date_str, existing_files, target_folder):
+    """轮询等待剪藏落盘并认领（一轮完整 WAIT_CLIP_TOTAL 预算）。返回
+    find_and_rename_in_vault 的二元组 (renamed, actual_date)。"""
+    deadline = time.time() + WAIT_CLIP_TOTAL
+    while time.time() < deadline:
+        renamed, actual_date = find_and_rename_in_vault(
+            title, date_str, existing_files, target_folder=target_folder,
+            require_stable=True,
+        )
+        if renamed:
+            return renamed, actual_date
+        time.sleep(WAIT_CLIP_POLL)
+    return False, None
 
 
 def find_and_rename_in_vault(
@@ -1661,6 +1837,8 @@ def find_and_rename_in_vault(
         if require_stable and not _file_write_settled(md_file):
             print("    ⏳ 候选文件仍在写盘，本轮跳过待下轮轮询")
             return False, None
+        if _block_if_empty_clip_shell(md_file):
+            return False, None  # 空壳已摘除：继续轮询（真文件可能晚到），终局按 empty_clip 失败
         stem = md_file.stem
         # 从文件内容提取真实发布日期（Web Clipper 保留 *YYYY年M月D日*），覆盖降级值
         try:
@@ -1690,12 +1868,20 @@ def find_and_rename_in_vault(
     new_files = [(f, m) for f, m, is_new in recent_files if is_new]
     if new_files:
         if len(new_files) > 1:
-            print(f"    ⚠️  发现 {len(new_files)} 个新文件，无法确定本文对应文件，跳过自动重命名")
+            # 歧义新文件中的空壳仍要处置：否则滞留 vault 永不清理（认领路径只跳过
+            # 不删除）；摘壳后下一轮轮询若只剩一个新文件即可正常认领
+            acted = [f.name[:40] for f, _ in new_files if _block_if_empty_clip_shell(f)]
+            if acted:
+                print(f"    ⚠️ 新文件中处置 {len(acted)} 个空壳/疑似空壳（见上行），其余仍不自动认领")
+            else:
+                print(f"    ⚠️  发现 {len(new_files)} 个新文件，无法确定本文对应文件，跳过自动重命名")
             return False, None
         newest = new_files[0][0]
         if require_stable and not _file_write_settled(newest):
             print("    ⏳ 新文件仍在写盘，本轮跳过待下轮轮询")
             return False, None
+        if _block_if_empty_clip_shell(newest):
+            return False, None  # 空壳已摘除：继续轮询（真文件可能晚到），终局按 empty_clip 失败
         # 从文件内容提取真实发布日期（Web Clipper 保留 *YYYY年M月D日*），覆盖降级值
         try:
             file_date = extract_date_from_content(newest.read_text(encoding="utf-8", errors="ignore"))
@@ -1741,8 +1927,9 @@ def save_one_article(
     - 'deleted'：永久不可恢复页（发布者删除/违规不可查看/账号屏蔽），date_str=None（调用方调 mark_deleted）
     调用方据 status 分流：saved→mark_saved，deleted→mark_deleted，failed→仅计数。
     """
-    global _LAST_FAILURE_SIGNATURE
+    global _LAST_FAILURE_SIGNATURE, _SHELL_CLIP_REMOVED
     _LAST_FAILURE_SIGNATURE = "unknown"
+    _SHELL_CLIP_REMOVED = False
 
     url = article["url"]
     title = article.get("title", "Unknown") or "Unknown"
@@ -1768,17 +1955,7 @@ def save_one_article(
     print(f"    命名兜底日期: {date_str}（真实发布日期待页面/内容覆盖）")
 
     # 记录 vault 中当前 .md 文件列表（用于后续检测新文件）
-    existing_files = set()
-    for d in [CLIPPINGS_DIR, VAULT_DIR]:
-        if d.exists():
-            # 与 find_and_rename 一致：CLIPPINGS_DIR 用 rglob，否则快照漏记深层文件，
-            # 轮询时会把旧的畸形目录文件误判为"新文件"而错认领。
-            matcher = d.rglob if d == CLIPPINGS_DIR else d.glob
-            for f in matcher("*.md"):
-                try:
-                    existing_files.add((f, os.path.getmtime(f)))
-                except OSError:
-                    pass
+    existing_files = _snapshot_claimable_files()
 
     # 2. 打开文章
     print(f"  打开: {title[:50]}...")
@@ -1869,63 +2046,58 @@ def save_one_article(
 
     # 3. 触发 Web Clipper
     activate_browser(browser_app)
-
-    if mode == "quick":
-        print(f"    触发 quick_clip ({'+'.join(shortcut_mods)}+{QUICK_CLIP_KEY})...")
-        # 诊断（systematic-debugging 假设 A5）：打印当前前台应用，验证 launchd 跑时
-        # Chrome 是否真的获得焦点。预期：交互式跑 → 'Google Chrome'；launchd 跑若
-        # 返回其他值或 <empty>，则 A5 成立（GUI session 隔离）。
-        print(f"    [诊断] quick_clip 触发时前台应用={get_frontmost_app()!r}", flush=True)
-        trigger_quick_clip(shortcut_mods)
-    elif "Chrome" in browser_app:
-        print(f"    触发 clipper (Cmd+Shift+{CLIPPER_KEY})...")
-        if not trigger_clipper_with_receipt():
-            # 弹窗未出现：命令层未响应，文件轮询必然空等，快速失败止损
-            _LAST_FAILURE_SIGNATURE = "popup_missing"
-            close_tab(browser_app)
-            time.sleep(WAIT_CLOSE_TAB)
-            return "failed", None
-    else:
-        print(f"    触发 clipper (Cmd+Shift+{CLIPPER_KEY})...")
-        trigger_clipper_and_save(shortcut_mods)
+    if not _fire_clipper(browser_app, mode, shortcut_mods):
+        # 弹窗未出现：命令层未响应，文件轮询必然空等，快速失败止损
+        _LAST_FAILURE_SIGNATURE = "popup_missing"
+        close_tab(browser_app)
+        time.sleep(WAIT_CLOSE_TAB)
+        return "failed", None
 
     # 4. 轮询查找新保存的文件（替代固定 sleep，修复夜间 Web Clipper 写盘慢的时序竞争）
     #    交互式通常 2-4s 落盘；launchd 夜间场景（屏幕休眠 / Chrome 后台）常 >6s，
     #    固定等待会误判"未找到"→ 文件稍后落盘滞留 Clippings。改为轮询：文件一到即认领。
     print(f"    查找并重命名（轮询等待落盘，最长 {WAIT_CLIP_TOTAL:g}s）...")
     time.sleep(WAIT_CLIP_SAVE)  # 起步间隔仅 1s：半成品由 require_stable 双采样防护
-    renamed = False
-    actual_date = None  # find_and_rename 可能从内容提取到真实日期覆盖降级值
-    deadline = time.time() + WAIT_CLIP_TOTAL
-    while time.time() < deadline:
-        renamed, actual_date = find_and_rename_in_vault(
-            title, date_str, existing_files, target_folder=target_folder,
-            require_stable=True,
-        )
-        if renamed:
-            break
-        time.sleep(WAIT_CLIP_POLL)
+    renamed, actual_date = _poll_for_clip(title, date_str, existing_files, target_folder)
 
     if not renamed and _reprobe_add_button():
         # 晚到按钮补点：首弹 AX 预算内未就绪、回车兜底也没落盘——按钮可能只是
         # 迟到（冷启动重页面）。点中后重新给一轮完整落盘轮询。
         print("    🔁 晚到按钮已补点，再轮询落盘...")
-        deadline = time.time() + WAIT_CLIP_TOTAL
-        while time.time() < deadline:
-            renamed, actual_date = find_and_rename_in_vault(
-                title, date_str, existing_files, target_folder=target_folder,
-                require_stable=True,
-            )
+        renamed, actual_date = _poll_for_clip(title, date_str, existing_files, target_folder)
+
+    if not renamed and _SHELL_CLIP_REMOVED:
+        # I-3 就地重试一次：空壳多发生在「运行间歇后的首剪」（Chrome 冷启动），等
+        # 下一时槽重试大概率还是首剪、再吃一次同样的冷启动；页面还开着，就地重剪
+        # 只需 ~30s。仅 empty_clip、仅一次。重试用**新快照**：旧空壳已移 .trash，
+        # 两次触发的产物不会互成歧义；原 existing_files 保留给下方 purge（清首触发
+        # 的本轮新增垃圾）。
+        print("    ⚠️ 空壳剪藏（正文未写入）已摘除，就地重试一次...")
+        retry_existing = _snapshot_claimable_files()
+        activate_browser(browser_app)
+        if _fire_clipper(browser_app, mode, shortcut_mods):
+            time.sleep(WAIT_CLIP_SAVE)
+            renamed, actual_date = _poll_for_clip(title, date_str, retry_existing, target_folder)
             if renamed:
-                break
-            time.sleep(WAIT_CLIP_POLL)
+                print("    ✅ 空壳重试认领成功")
+        else:
+            # 重试触发弹窗未出现：按 popup_missing 归因（环境问题而非内容问题）
+            _LAST_FAILURE_SIGNATURE = "popup_missing"
+            print("    ⚠️ 重试触发剪藏器弹窗未出现（popup_missing）")
 
     if not renamed:
-        folder_info = f"{target_folder}/" if target_folder else ""
-        print(f"    ⚠️  未找到保存的文件，可能需要手动移动到: {folder_info}{date_str} {sanitize_filename(title)}.md")
-        _LAST_FAILURE_SIGNATURE = "file_not_found"
-        # 兜底：剪藏可能打在验证/滑块页上落盘了 title=微信公众平台 的垃圾 .md
-        # （认领失配的典型伴随物）。只清本轮新增，存量垃圾与宽口径命中不物理删除。
+        if _SHELL_CLIP_REMOVED:
+            # 空壳剪藏已摘除且重试仍未认领到真文件：按 empty_clip 失败，文章保持
+            # 未保存下轮自动重试（重试触发失败时签名已是 popup_missing，不覆盖）。
+            if _LAST_FAILURE_SIGNATURE != "popup_missing":
+                print("    ⚠️ 空壳剪藏重试后仍未落盘，本篇按失败处理待重试")
+                _LAST_FAILURE_SIGNATURE = "empty_clip"
+        else:
+            folder_info = f"{target_folder}/" if target_folder else ""
+            print(f"    ⚠️  未找到保存的文件，可能需要手动移动到: {folder_info}{date_str} {sanitize_filename(title)}.md")
+            _LAST_FAILURE_SIGNATURE = "file_not_found"
+        # M-4：两条失败路径都清本轮新增的验证页剪藏垃圾（purge 只删 title=微信公众平台
+        # 精确命中的新文件，语义安全；存量垃圾与宽口径命中不物理删除）
         _purge_new_verify_clippings(existing_files)
 
     # 5. 关闭标签页（尝试后台关闭，不激活浏览器）
@@ -1939,6 +2111,83 @@ def save_one_article(
     if renamed:
         return "saved", (actual_date or date_str)
     return "failed", None
+
+
+# ==================== 对账：已存文章内容完整性 ====================
+
+def verify_saved_content(days: int = VERIFY_CONTENT_WINDOW_DAYS) -> int:
+    """对账近期已存文章的 vault 文件完整性（缺失 / 空壳）。报告式：只打印不改 DB。
+
+    覆盖守卫管不到的两类静默丢失：文件落盘后被删除/移走（2026-12-08 id=4114：
+    DB 已保存、全 vault 无文件），以及历史空壳残留。标题匹配用去符号 token 归一
+    ——文件名中 |"/: 等已净化为 -，朴素子串匹配会把合法文件误报为缺失。
+    返回异常文章数；DB 不可读返回 -1（main 映射为退出码 2，评审 M-6）。
+    """
+    cutoff = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%S")
+    try:
+        with closing(sqlite3.connect(DB_FILE)) as con:
+            rows = con.execute(
+                "SELECT id, title, knowledge_base FROM articles "
+                "WHERE obsidian_saved=1 AND obsidian_saved_at >= ? "
+                "ORDER BY knowledge_base, id",
+                (cutoff,),
+            ).fetchall()
+    except sqlite3.Error as e:
+        # M-6：DatabaseError（file is not a database 等）与 OperationalError 一并处理，
+        # 且不得返回 0 冒充「干净」——对账未能执行要走独立退出码
+        print(f"⚠️ DB 读取失败（{e}），对账未能执行")
+        return -1
+
+    def _tok(s: str) -> str:
+        # 仅保留字母/数字/CJK：两侧同构净化，文件名净化字符（- 替换）不破坏匹配
+        return re.sub(r"[\W_]+", "", unicodedata.normalize("NFC", s or ""), flags=re.UNICODE)
+
+    # 一次性建 vault 文件索引（rglob 覆盖 KB 子文件夹与 Clippings）
+    skip_parts = {".obsidian", ".trash"}
+    index = []  # (stem_token, path, size)
+    for p in VAULT_DIR.rglob("*.md"):
+        if any(part in skip_parts for part in p.parts):
+            continue
+        try:
+            size = p.stat().st_size
+        except OSError:
+            continue
+        index.append((_tok(p.stem), p, size))
+
+    anomalies = []  # (id, kb, title, 说明)
+    no_title_ids = []  # 标题归一后为空，无法匹配（M-6：显式报告而非静默跳过）
+    for id_, title, kb in rows:
+        t = _tok(title)
+        if not t:
+            no_title_ids.append(id_)
+            continue
+        cands = [size for tok_, _, size in index if tok_ and (t in tok_ or tok_ in t)]
+        if not cands:
+            anomalies.append((id_, kb, title, "文件缺失"))
+        elif max(cands) < 200:
+            anomalies.append((id_, kb, title, f"疑似空壳（最大同名文件 {max(cands)}B）"))
+
+    print(f"\n对账：最近 {days} 天已保存文章 × vault 文件完整性（{len(rows)} 篇）")
+    if anomalies:
+        print(f"⚠️ {len(anomalies)} 篇异常：")
+        for id_, kb, title, what in anomalies:
+            print(f"  [{kb}] id={id_} {title[:44]} — {what}")
+        ids = ", ".join(str(a[0]) for a in anomalies)
+        print("重置待重存：")
+        print(f"  UPDATE articles SET obsidian_saved=0, obsidian_saved_at=NULL WHERE id IN ({ids});")
+    else:
+        print("✅ 全部文章都能在 vault 找到非空壳文件")
+    if no_title_ids:
+        print(f"⚠️ {len(no_title_ids)} 篇标题归一后为空，无法匹配文件（跳过）: "
+              f"id={', '.join(map(str, no_title_ids))}")
+    return len(anomalies)
+
+
+def _verify_content_exit_code(anomalies: int) -> int:
+    """对账结果 → 进程退出码：0=干净，1=有异常，-1（DB 不可读）→ 2。"""
+    if anomalies < 0:
+        return 2
+    return 1 if anomalies > 0 else 0
 
 
 # ==================== 主函数 ====================
@@ -1961,6 +2210,9 @@ def main():
                         help="跳过启动时 reclaim（由增量更新流程用于避免重复扫描）")
     parser.add_argument("--skip-preflight", action="store_true",
                         help="跳过环境预检（扩展安装/启用/快捷键/输入法）")
+    parser.add_argument("--verify-content", action="store_true",
+                        help="对账模式：报告窗口期内已存文章的缺失/空壳文件（不保存、不改 DB；"
+                             "退出码 0=干净 1=有异常 2=DB 不可读）")
     parser.add_argument(
         "--human-in-loop", action="store_true",
         help="人在回路：撞到微信滑块验证页时等待真人拖动滑块"
@@ -1986,6 +2238,11 @@ def main():
         sys.exit(1)
     except StopIteration:
         pass  # Vault 空但可读，放行
+
+    # 对账模式：只报告，不进保存流程（无需浏览器/预检/DB 写入）。
+    # 退出码 0=干净 / 1=有异常 / 2=对账未能执行（M-6：DB 打不开不得冒充「干净」）
+    if args.verify_content:
+        sys.exit(_verify_content_exit_code(verify_saved_content()))
 
     # review PR#11 #3：saver 独立运行时也确保 AppNap 禁用（不依赖 incremental_update 预调）
     ensure_appnap_disabled()

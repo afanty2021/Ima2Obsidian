@@ -1875,6 +1875,11 @@ def _block_if_empty_clip_shell(md_file: Path) -> bool:
         # 或值为空（裸 `source:` 空键）都算「没有可信剪藏来源」→ 疑手写笔记/残稿，
         # 只跳认领绝不动文件（12-09 评审探针 B：裸空键旧实现会被误判成剪藏形状摘除）
         if _frontmatter_source_empty(fm.group(1)):
+            # 分类口径（12-09 复查 F-2，文档化决策）：本分支不置 _SHELL_CLIP_REMOVED
+            # → save_one_article 终局按 file_not_found（环境类）归类——不计 empty_clip
+            # 终态计数、无就地重试。与半壳「模板七键不全」先例同构：疑手写笔记不能动
+            # 文件，也不该把「疑似」当确定性失败推向终态；重复出现靠本守卫打印（每
+            # run 一次）+ reclaim 不回收清单暴露。
             _print_shell_guard_once(str(md_file),
                 f"    ⚠️ 正文近空但无 source 值（疑手写短笔记不处置），本轮跳过认领: {md_file.name[:50]}")
             return True
@@ -2597,6 +2602,21 @@ def main():
     if args.dry_run:
         print("运行模式: 预览 (DRY RUN)")
 
+    # 终态机制的醒目出口：连续 empty_clip 失败被移出队列的文章每次运行都列出
+    # （全库口径，不限 --kb）——移出后它们不再产生失败/告警，唯一的提醒在这里；
+    # 全静默的话被漏放的文章就再无自动信号（12-09 评审 I-3）。必须在 unsaved==0
+    # 早退之前：队列只剩终态文章时 main 在此处直接返回，清单放在保存主流程里
+    # 就永远轮不到打印（12-09 复查 F-1）
+    terminal_rows = get_terminal_save_failures()
+    if terminal_rows:
+        print(f"⛔ 以下文章连续 ≥{SAVE_FAILURE_TERMINAL_AFTER} 次保存失败（empty_clip），"
+              f"已移出待保存队列，不再自动重试：")
+        for _aid, _t, _kb, _n, _at in terminal_rows:
+            print(f"   id={_aid} [{_kb}] {(_t or '?')[:40]}（连续 {_n} 次，最近 {_at}）")
+        print("   人工确认 vault 文件正文完整后恢复入队：")
+        print("   DELETE FROM saver_failures WHERE article_id=<id>;")
+        print()
+
     if stats["unsaved"] == 0:
         print("\n✅ 没有待保存的文章")
         return
@@ -2619,19 +2639,6 @@ def main():
         print(f"ℹ️  待保存 {stats_before['unsaved']} 篇 > 本轮节流上限 {MAX_SAVE_PER_RUN} 篇"
               f"（防微信风控），剩余 {stats_before['unsaved'] - len(articles)} 篇留待下轮")
     print(f"\n本次处理: {len(articles)} 篇\n")
-
-    # 终态机制的醒目出口：连续 empty_clip 失败被移出队列的文章每次运行都列出
-    # （全库口径，不限 --kb）——移出后它们不再产生失败/告警，唯一的提醒在这里；
-    # 全静默的话被漏放的文章就再无自动信号（12-09 评审 I-3）
-    terminal_rows = get_terminal_save_failures()
-    if terminal_rows:
-        print(f"⛔ 以下文章连续 ≥{SAVE_FAILURE_TERMINAL_AFTER} 次保存失败（empty_clip），"
-              f"已移出待保存队列，不再自动重试：")
-        for _aid, _t, _kb, _n, _at in terminal_rows:
-            print(f"   id={_aid} [{_kb}] {(_t or '?')[:40]}（连续 {_n} 次，最近 {_at}）")
-        print("   人工确认 vault 文件正文完整后恢复入队：")
-        print("   DELETE FROM saver_failures WHERE article_id=<id>;")
-        print()
 
     if not args.dry_run:
         print("请确保:")

@@ -5,7 +5,8 @@
 机制：empty_clip 失败计数入 saver_failures 表（record_empty_clip_failure），
 连续达 SAVE_FAILURE_TERMINAL_AFTER(3) → 全部待保存查询移出（saver
 get_unsaved_articles/get_stats 与 update 侧 count_unsaved_articles 同口径），
-运行开始时打印醒目清单 + 恢复 SQL；保存成功/删除清零（clear_save_failure）。
+运行开始时打印醒目清单 + 恢复 SQL；保存成功/删除清零（clear_save_failure），
+reclaim 救回同样清零（复查 F-3：commit 成功后按救回 id 清行）。
 只计 empty_clip：popup_missing/file_not_found 是环境问题，换轮自愈不推向终态。
 
 隔离：全部走 temp_db（conftest 已 patch 全模块 DB_FILE）+ init_database 建表，
@@ -17,6 +18,7 @@ import pytest
 
 import ima_incremental_update as upd
 import ima_obsidian_saver as saver
+import reclaim_clippings
 from ima_common import SAVE_FAILURE_TERMINAL_AFTER, init_database
 
 ARTICLE = {"id": 1, "url": "https://mp.weixin.qq.com/s?__biz=B&mid=M&idx=1&sn=T1",
@@ -172,3 +174,60 @@ class TestMainLoopWiring:
         n = con.execute("SELECT COUNT(*) FROM saver_failures").fetchone()[0]
         con.close()
         assert n == 0
+
+    def test_terminal_only_queue_lists_before_early_return(self, one_unsaved, tmp_path, monkeypatch, capsys):
+        """复查 F-1：队列只剩终态文章（unsaved==0 走早退）时，醒目清单是移出后
+        唯一的自动信号，必须在早退之前照常打印——清单原放在保存主流程里，
+        早退路径永远轮不到它"""
+        for _ in range(SAVE_FAILURE_TERMINAL_AFTER):
+            saver.record_empty_clip_failure(1)
+        # _run_main 的 save 桩不会被调到：unsaved==0 在「本次处理」之前早退
+        self._run_main(monkeypatch, tmp_path, ("saved", None, "unknown"))
+        out = capsys.readouterr().out
+        assert "以下文章连续 ≥3 次保存失败（empty_clip）" in out
+        assert "id=1 [AI] 终态测试文章甲" in out
+        assert "DELETE FROM saver_failures WHERE article_id=<id>;" in out
+        assert "本次处理" not in out  # 确证走的是早退路径
+
+
+class TestReclaimRescueClearsCounter:
+    """复查 F-3：reclaim --apply 救回（回收滞留文件标 saved）也必须清失败计数——
+    否则残留行让醒目清单/terminal 统计永远挂着已救回的文章。"""
+
+    def test_apply_rescue_clears_failure_rows(self, temp_db, tmp_path, monkeypatch):
+        init_database()
+        con = sqlite3.connect(temp_db)
+        con.execute(
+            "INSERT INTO articles (url, title, knowledge_base, status, obsidian_saved) "
+            "VALUES (?,?,?,?,?)",
+            (ARTICLE["url"], ARTICLE["title"], "AI", "success", 0),
+        )
+        con.commit()
+        con.close()
+        for _ in range(SAVE_FAILURE_TERMINAL_AFTER):
+            saver.record_empty_clip_failure(1)
+        assert saver.get_stats()["terminal"] == 1  # 前置：已是终态
+
+        vault = tmp_path / "Vault"
+        clip = vault / "Clippings"
+        (vault / "AI").mkdir(parents=True)
+        clip.mkdir(parents=True)
+        (clip / "终态测试文章甲.md").write_text("正文\n*2026年1月2日 10:00*\n",
+                                                encoding="utf-8")
+        monkeypatch.setattr("reclaim_clippings.VAULT_DIR", vault)
+        monkeypatch.setattr("reclaim_clippings.CLIPPINGS_DIR", clip)
+        monkeypatch.setattr("ima_obsidian_saver.VAULT_DIR", vault)
+        monkeypatch.setattr("ima_obsidian_saver.CLIPPINGS_DIR", clip)
+        monkeypatch.setattr("sys.argv", ["reclaim_clippings.py", "--apply"])
+
+        assert reclaim_clippings.main() == 0
+
+        # 文件救回 + DB 标 saved + 失败行清零（terminal 统计归零）
+        assert (vault / "AI" / "260102 终态测试文章甲.md").exists()
+        con = sqlite3.connect(temp_db)
+        saved = con.execute("SELECT obsidian_saved FROM articles WHERE id=1").fetchone()[0]
+        n = con.execute("SELECT COUNT(*) FROM saver_failures").fetchone()[0]
+        con.close()
+        assert saved == 1
+        assert n == 0
+        assert saver.get_stats()["terminal"] == 0

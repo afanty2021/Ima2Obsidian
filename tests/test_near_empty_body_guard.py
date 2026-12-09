@@ -6,9 +6,10 @@
 
 守卫（2026-12-09）：_near_empty_body_hit（剥 frontmatter + 剔图片/HTML/md 标记/空白
 + 剔微信 chrome/widget 短语后 < NEAR_EMPTY_BODY_MIN_CHARS(130) 字 且 内容图 <
-NEAR_EMPTY_BODY_MIN_IMAGES(2) 张）→ 阻止认领；frontmatter 有 source 键（剪藏产物
-恒带，用户手写笔记没有）→ 物理处置移 .trash + 就地重试一次（复用空壳 I-3 路径，
-终局同按 empty_clip 失败）。
+NEAR_EMPTY_BODY_MIN_IMAGES(2) 张）→ 阻止认领；frontmatter source **值**非空（剪藏
+产物恒带非空值；键缺失或裸空键都算「无可信来源」走保护路径——_frontmatter_source_empty
+单源口径）→ 物理处置移 .trash + 就地重试一次（复用空壳 I-3 路径，终局同按
+empty_clip 失败）。
 
 **图片豁免（2026-12-09 用户拍板）**：内容在图里的合法图片帖不拦——简街篇实证
 （原文即两张图，网页与 vault 内容一致、剪藏忠实，去噪 36 字/3 图）。**已知代价
@@ -271,6 +272,25 @@ class TestShellGuardNearEmptyBranch:
         assert "明细-Clippings" in out
         assert "明细-AI" in out
         assert "明细-重复" not in out
+
+    def test_ambiguous_same_named_files_each_reported(self, tmp_path, monkeypatch, capsys):
+        """守卫调用点集成钉住（12-09 复查 F-4）：同 run 两个**同名**产物落在不同
+        目录（就地重试第二份 Untitled.md 的生产形状），歧义新文件分支对每个文件
+        各打一次明细。上面的 helper 级用例钉不住调用点——去重键回退成文件名的
+        变异（M-I）曾全量存活：本用例下第二个文件会被同名键吞掉明细行。"""
+        vault, clippings = _make_vault(tmp_path, monkeypatch)
+        (clippings / "Untitled.md").write_text(RENDER_FAIL_TXT, encoding="utf-8")
+        (vault / "Untitled.md").write_text(RENDER_FAIL_TXT, encoding="utf-8")
+        renamed, _ = saver.find_and_rename_in_vault(
+            LONG_TITLE, "260101", existing_files=set(),
+            target_folder="AI", require_stable=True,
+        )
+        out = capsys.readouterr().out
+        assert renamed is False
+        assert saver._SHELL_CLIP_REMOVED is True
+        # 歧义分支：两个守卫处置各一行 + 汇总行
+        assert out.count("已移入 .trash") == 2
+        assert "新文件中处置 2 个空壳/疑似空壳" in out
 
     def test_real_file_still_claimed(self, tmp_path, monkeypatch):
         vault, clippings = _make_vault(tmp_path, monkeypatch)

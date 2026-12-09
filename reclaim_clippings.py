@@ -24,7 +24,7 @@ from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 
-from ima_common import now_saved_at
+from ima_common import now_saved_at, ensure_saver_failures_table
 from ima_obsidian_saver import (
     DB_FILE, VAULT_DIR, CLIPPINGS_DIR,
     sanitize_filename, extract_date_from_content,
@@ -273,6 +273,7 @@ def main():
         #          BaseException 不在 commit 后回滚文件（保留"丑但一致"状态）。
         #      (e) 回滚 rename 也失败（磁盘满 / 权限）→ dead-letter，打印 src/dst/错误
         moved, marked = 0, 0
+        rescued_ids = []  # UPDATE 成功的文章 id（复查 F-3：commit 成功后清其失败计数）
         rollback_failures = []  # 回滚 rename 失败的 (src, dst, err)，供 dead-letter 汇总
         renamed_pairs = []  # [(src_path, dst_path), ...] 已成功的 rename，供全量回滚
         phase1_aborted = False
@@ -306,6 +307,7 @@ def main():
                         continue
                     moved += 1
                     marked += 1
+                    rescued_ids.append(aid)
             except BaseException as e:
                 # (c) Phase 1 期间的中断：commit 没尝试过，安全回滚
                 print(f"  ❌ reclaim 中断（{type(e).__name__}: {e}），回滚已 rename 文件")
@@ -346,6 +348,23 @@ def main():
                     moved = 0
                     marked = 0
                     aborted_reason = "commit 失败: {}".format(e)
+                else:
+                    # 复查 F-3：救回 = 重新保存成功，此前攒下的 empty_clip 失败计数
+                    # （乃至已终态移出队列）必须清零——否则残留行让醒目清单/terminal
+                    # 统计永远挂着已救回的文章。独立事务：此处失败只退化为本修复前
+                    # 的行为（行残留，saver 侧保存成功时兜底清零），不影响本次回收。
+                    # 表可能不存在（saver 新版从未运行过）→ ensure 幂等建表后 DELETE。
+                    if rescued_ids:
+                        try:
+                            ensure_saver_failures_table(conn)
+                            conn.execute(
+                                "DELETE FROM saver_failures WHERE article_id IN (%s)"
+                                % ",".join("?" * len(rescued_ids)),
+                                rescued_ids,
+                            )
+                            conn.commit()
+                        except sqlite3.Error as e:
+                            print(f"  ⚠️ 清理 saver_failures 失败（残留行待 saver 下次成功清零）: {e}")
             # 注意：commit 成功后若发生 BaseException，让其在汇总前正常传播，
             # 文件保留在 KB（与已提交的 DB 一致），避免永久孤儿
 

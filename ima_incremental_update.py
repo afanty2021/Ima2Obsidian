@@ -878,29 +878,36 @@ def count_unsaved_articles(kb_name: str = None):
     """统计未保存到 Obsidian 的微信文章数（含历史漏存，用于决定是否触发保存重试）
 
     kb_name=None 时不限知识库（17:10 兜底槽前置判断用全库口径）。
+    与 saver 的 get_unsaved_articles 同口径排除终态文章（连续 empty_clip 失败
+    达 SAVE_FAILURE_TERMINAL_AFTER 次已移出队列）——否则 17:10 门控会被它们
+    永久判「有残留」→ 每个兜底槽都重跑、调度器永久非零退出（12-09 评审 I-3）。
     DB 读异常返回 None（区别于「确实为 0」）：前置判断的 skip 必须建立在
     确定的事实上，读不出来时按 fail-open 照跑；调用方不 skip 的可自行归零。
     """
     import sqlite3
     from contextlib import closing
     try:
-        from ima_common import DB_FILE
+        from ima_common import (DB_FILE, SAVE_FAILURE_TERMINAL_AFTER,
+                                ensure_saver_failures_table)
         # closing 保证异常路径也关闭连接，避免 launchd 长跑累积 fd 泄漏
         with closing(sqlite3.connect(DB_FILE)) as conn:
+            ensure_saver_failures_table(conn)
             c = conn.cursor()
             if kb_name:
                 where_kb = "knowledge_base = ?"
-                params = (kb_name,)
+                params = [kb_name]
             else:
                 where_kb = "1=1"
-                params = ()
+                params = []
             c.execute(f"""
                 SELECT COUNT(*) FROM articles
                 WHERE {where_kb}
                   AND status = 'success'
                   AND url LIKE '%mp.weixin.qq.com%'
                   AND (obsidian_saved = 0 OR obsidian_saved IS NULL)
-            """, params)
+                  AND id NOT IN (SELECT article_id FROM saver_failures
+                                 WHERE consecutive >= ?)
+            """, params + [SAVE_FAILURE_TERMINAL_AFTER])
             return c.fetchone()[0]
     except Exception:
         return None

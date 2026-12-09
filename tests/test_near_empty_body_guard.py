@@ -11,8 +11,9 @@ NEAR_EMPTY_BODY_MIN_IMAGES(2) 张）→ 阻止认领；frontmatter 有 source �
 终局同按 empty_clip 失败）。
 
 **图片豁免（2026-12-09 用户拍板）**：内容在图里的合法图片帖不拦——简街篇实证
-（原文即两张图，网页与 vault 内容一致、剪藏忠实，去噪 36 字/3 图）。真渲染失败页
-图片同样渲染不出（0-1 图），不会被豁免漏放。
+（原文即两张图，网页与 vault 内容一致、剪藏忠实，去噪 36 字/3 图）。**已知代价
+（同日评审 IMP-1）**：渲染失败产物图数不定（生产实证 0-7 图，Gromov 71 字/7 图），
+≥2 图即漏放——用户已接受该漏放以换取图片帖可达，对账另有信息级清单缓解。
 
 阈值依据（全 vault 3410 篇同口径实测）：坏样本最高 123，最短真短文 140——真短文
 误伤后果=失败留队列+日志显式告警，漏放后果=假 saved，方向失败安全。
@@ -28,7 +29,7 @@ from datetime import datetime
 import pytest
 
 import ima_obsidian_saver as saver
-from tests.test_empty_clip_shell import LONG_TITLE, _make_vault, _normal_txt
+from tests.clip_fixtures import LONG_TITLE, SHELL_TXT, _make_vault, _normal_txt
 
 # 生产坏样本逐字还原（2026-12-09 粗心≠大意，去噪后 16 字、0 图）
 WIDGET_ONLY_TXT = (
@@ -75,6 +76,18 @@ def _real_short_txt(n: int = 140) -> str:
     unit = "昨天大盘碰到压力位，短期趋势没破坏，中期目标也没变化。"
     body = (unit * (n // len(unit) + 1))[:n]
     return '---\ntitle: "真短文标题也足够长用于认领匹配"\nsource: "https://mp.weixin.qq.com/s/short"\n---\n' + body
+
+
+# 手写笔记真形状（12-09 评审 IMP-2）：正文纯 CJK 117 字——raw ≥100 使空壳宽判据
+# （source 空 + raw <100）不拦、去噪 <130 使近空判据命中、frontmatter 无 source 键
+# → 必须走进「近空无 source 只跳认领」分支（旧 fixture 8 字正文被宽判据先截住，
+# 该分支零覆盖，变异 M2 全量存活）
+_NOTE_BODY_117 = "随手记的正文内容。" * 13  # 9 字 × 13 = 117
+NOTE_NO_SOURCE_TXT = '---\ntitle: "随手长记足够长"\ntags: []\n---\n' + _NOTE_BODY_117
+# 同形状但 source 键存在、值为空（裸空键）：同走保护路径（探针 B：旧实现
+# `^source:` 只查键存在，裸空键会被误判成剪藏形状摘除）
+NOTE_BARE_SOURCE_TXT = ('---\ntitle: "随手长记足够长"\nsource:\ntags: []\n---\n'
+                        + _NOTE_BODY_117)
 
 
 @pytest.fixture(autouse=True)
@@ -125,6 +138,25 @@ class TestNearEmptyBodyHit:
         """最短真短文形状（140 字连贯正文）不误伤——阈值即按它定"""
         assert saver._near_empty_body_hit(_real_short_txt(140)) is False
 
+    def test_chars_boundary_exactly_130_passes(self):
+        """字数边界：恰 130 字不拦（`< 130` 语义；12-09 评审 IMP-3，变异 M4a 曾存活）"""
+        assert saver._near_empty_body_chars(_real_short_txt(130)) == 130
+        assert saver._near_empty_body_hit(_real_short_txt(130)) is False
+
+    def test_chars_exactly_129_hits(self):
+        """字数边界另一侧：129 字命中（与 130 放行成对钉住阈值）"""
+        assert saver._near_empty_body_chars(_real_short_txt(129)) == 129
+        assert saver._near_empty_body_hit(_real_short_txt(129)) is True
+
+    def test_thresholds_are_named_constants(self):
+        """核心阈值常量钉住（对照 VERIFY_SHELL_MAX_BYTES 的钉法；改值必须显式过这关）"""
+        assert saver.NEAR_EMPTY_BODY_MIN_CHARS == 130
+        assert saver.NEAR_EMPTY_BODY_MIN_IMAGES == 2
+
+    def test_bom_prefixed_near_empty_hit(self):
+        """BOM 前缀的近空剪藏仍命中（先剥 BOM 再匹配 fm；变异 M18 曾存活）"""
+        assert saver._near_empty_body_hit("\ufeff" + WIDGET_ONLY_TXT) is True
+
     def test_normal_article_not_hit(self):
         assert saver._near_empty_body_hit(_normal_txt()) is False
 
@@ -167,8 +199,10 @@ class TestShellGuardNearEmptyBranch:
         trashed = list((tmp_path / "Vault" / ".trash").glob("*.md"))
         assert len(trashed) == 1 and trashed[0].name == "Untitled.md"
 
-    def test_near_empty_no_source_key_blocked_not_touched(self, tmp_path, monkeypatch):
-        """无 source 键 + 近空正文：疑手写短笔记，只跳认领，文件绝不动"""
+    def test_no_source_short_note_blocked_via_wide_shell(self, tmp_path, monkeypatch):
+        """无 source 键 + 短正文（8 字）：这是**空壳宽判据**路径（source 视为空 +
+        raw<100 → 疑似空壳但七键不全 → 只跳认领），不是近空分支——两路径都要有
+        用例钉住（12-09 评审 IMP-2 曾因两形状混淆造成近空分支零覆盖）"""
         _, clippings = _make_vault(tmp_path, monkeypatch)
         note = clippings / "随手短记.md"
         note.write_text('---\ntags: []\n---\n今天只记一句话。\n', encoding="utf-8")
@@ -179,6 +213,64 @@ class TestShellGuardNearEmptyBranch:
         assert renamed is False
         assert note.exists()
         assert saver._SHELL_CLIP_REMOVED is False
+
+    def test_near_empty_no_source_value_blocked_not_touched(self, tmp_path, monkeypatch, capsys):
+        """近空真形状（raw≥100/去噪<130）+ 无 source 键：只跳认领，文件绝不动、
+        旗标不置（12-09 评审 IMP-2：变异 M2/M19 曾全量存活——本用例击杀之）"""
+        _, clippings = _make_vault(tmp_path, monkeypatch)
+        note = clippings / "随手长记.md"
+        note.write_text(NOTE_NO_SOURCE_TXT, encoding="utf-8")
+        renamed, _ = saver.find_and_rename_in_vault(
+            LONG_TITLE, "260101", existing_files=set(),
+            target_folder="AI", require_stable=True,
+        )
+        out = capsys.readouterr().out
+        assert renamed is False
+        assert note.exists()                       # 绝不动文件
+        assert saver._SHELL_CLIP_REMOVED is False  # 不按 empty_clip 失败
+        assert "正文近空但无 source 值" in out and "跳过认领" in out
+
+    def test_near_empty_bare_empty_source_value_blocked_not_touched(self, tmp_path, monkeypatch, capsys):
+        """裸空 `source:` 键（值空）：与无键同走保护路径——只跳认领不处置
+        （探针 B：旧实现 `^source:` 只查键存在会把这种文件移入 .trash）"""
+        _, clippings = _make_vault(tmp_path, monkeypatch)
+        note = clippings / "随手长记乙.md"
+        note.write_text(NOTE_BARE_SOURCE_TXT, encoding="utf-8")
+        renamed, _ = saver.find_and_rename_in_vault(
+            LONG_TITLE, "260101", existing_files=set(),
+            target_folder="AI", require_stable=True,
+        )
+        out = capsys.readouterr().out
+        assert renamed is False
+        assert note.exists()
+        assert saver._SHELL_CLIP_REMOVED is False
+        assert "正文近空但无 source 值" in out
+
+    def test_near_empty_129_chars_with_source_disposed(self, tmp_path, monkeypatch):
+        """边界另一侧的守卫级钉住：129 字近空 + source 有值 → 处置移 .trash
+        （阈值改小如 100 时本用例失败——变异 M14 曾存活）"""
+        _, clippings = _make_vault(tmp_path, monkeypatch)
+        bad = clippings / f"{LONG_TITLE}.md"
+        bad.write_text(_real_short_txt(129), encoding="utf-8")
+        renamed, _ = saver.find_and_rename_in_vault(
+            LONG_TITLE, "260101", existing_files=set(),
+            target_folder="AI", require_stable=True,
+        )
+        assert renamed is False
+        assert not bad.exists()
+        assert saver._SHELL_CLIP_REMOVED is True
+        assert len(list((tmp_path / "Vault" / ".trash").glob("*.md"))) == 1
+
+    def test_guard_print_dedup_is_per_path(self, capsys):
+        """打印去重按**完整路径**：同 run 同名第二份产物（不同目录）各有明细行，
+        同路径的歧义逐迭代重跑仍只打一次（12-09 评审 MIN-4）"""
+        saver._print_shell_guard_once("/v/Clippings/Untitled.md", "明细-Clippings")
+        saver._print_shell_guard_once("/v/AI/Untitled.md", "明细-AI")
+        saver._print_shell_guard_once("/v/Clippings/Untitled.md", "明细-重复")
+        out = capsys.readouterr().out
+        assert "明细-Clippings" in out
+        assert "明细-AI" in out
+        assert "明细-重复" not in out
 
     def test_real_file_still_claimed(self, tmp_path, monkeypatch):
         vault, clippings = _make_vault(tmp_path, monkeypatch)
@@ -213,7 +305,6 @@ class TestShellGuardNearEmptyBranch:
 
     def test_wide_shell_branch_takes_priority(self, tmp_path, monkeypatch, capsys):
         """70B 全空壳走空壳严判据分支（不走近空文案）——保 I-1 宽严语义"""
-        from tests.test_empty_clip_shell import SHELL_TXT
         _, clippings = _make_vault(tmp_path, monkeypatch)
         shell = clippings / "Untitled.md"
         shell.write_text(SHELL_TXT, encoding="utf-8")
@@ -341,14 +432,16 @@ class TestVerifyContentNearEmpty:
         assert "正文近空" in out and "1 图" in out
 
     def test_image_post_not_reported(self, tmp_path, monkeypatch, capsys):
-        """图片帖（简街 3 图/36 字）：与守卫同口径豁免，不再挂对账异常"""
+        """图片帖（简街 3 图/36 字）：与守卫同口径豁免，不挂对账异常；
+        但会进**信息级清单**（12-09 评审 IMP-1 的可见性设计）"""
         vault, _ = self._setup(tmp_path, monkeypatch, [(1, "窗口内简街图片帖文章标题", "AI")])
         kb = vault / "AI"
         kb.mkdir()
         (kb / "260101 窗口内简街图片帖文章标题.md").write_text(IMAGE_POST_TXT, encoding="utf-8")
         assert saver.verify_saved_content(days=30) == 0
         out = capsys.readouterr().out
-        assert "id=1" not in out
+        assert "篇异常" not in out and "正文近空（" not in out   # 不计异常
+        assert "图片帖豁免" in out and "id=1" in out              # 进信息级清单
 
     def test_real_short_article_not_reported(self, tmp_path, monkeypatch, capsys):
         """140 字真短文（阈值边界下紧邻的合法形态）不误报"""
@@ -364,6 +457,53 @@ class TestVerifyContentNearEmpty:
         kb.mkdir()
         (kb / "260101 窗口内完好文章标题.md").write_text(_normal_txt(), encoding="utf-8")
         assert saver.verify_saved_content(days=30) == 0
+
+    def test_read_failure_reported_as_io_error_not_near_empty(self, tmp_path, monkeypatch, capsys):
+        """读失败（stat 可用、read 抛 OSError）按「文件无法读取」单列，不冒充
+        「正文近空 0 字/0 图」误导运维方向（12-09 评审 MIN-1/M9：旧实现折叠成
+        空串且 docstring 与行为相反）"""
+        import os
+        vault, _ = self._setup(tmp_path, monkeypatch, [(1, "窗口内读失败文章标题", "AI")])
+        kb = vault / "AI"
+        kb.mkdir()
+        # 0o000 文件：stat（size≥200B 过字节闸）可用、read_text 抛 PermissionError
+        f = kb / "260101 窗口内读失败文章标题.md"
+        f.write_text("占位正文。" * 80, encoding="utf-8")   # >200B
+        os.chmod(f, 0o000)
+        try:
+            n = saver.verify_saved_content(days=30)
+            assert n == 1
+            out = capsys.readouterr().out
+            assert "文件无法读取" in out
+            assert "正文近空" not in out
+        finally:
+            os.chmod(f, 0o644)  # 还原权限，tmp 清理不受影响但保持卫生
+
+    def test_image_exempt_listed_as_info_not_anomaly(self, tmp_path, monkeypatch, capsys):
+        """恰 2 图近空（豁免边界）：不计异常、退出码口径不变，但进信息级清单
+        （12-09 评审 IMP-1：渲染失败剪藏 Gromov 71 字/7 图与图片帖同形状，
+        给「日后自行取舍」抓手；变异 M4c 曾存活——本用例击杀之）"""
+        vault, _ = self._setup(tmp_path, monkeypatch, [(1, "窗口内恰两图近空文章标题", "AI")])
+        kb = vault / "AI"
+        kb.mkdir()
+        two_imgs = re.sub(r'!\[[^\]]*\]\([^)]*\)\s*', '', IMAGE_POST_TXT, count=1)
+        assert saver._body_image_count(two_imgs) == 2
+        (kb / "260101 窗口内恰两图近空文章标题.md").write_text(two_imgs, encoding="utf-8")
+        assert saver.verify_saved_content(days=30) == 0
+        out = capsys.readouterr().out
+        assert "图片帖豁免" in out and "id=1" in out
+        assert "篇异常" not in out
+
+    def test_best_candidate_is_largest_file(self, tmp_path, monkeypatch, capsys):
+        """同名多份候选取**最大**文件判（信息保留最全）：小的近空副本不干扰
+        （变异 M20 min/max 交换曾存活——本用例击杀之）"""
+        vault, _ = self._setup(tmp_path, monkeypatch, [(1, "窗口内双候选文章标题甲", "AI")])
+        kb = vault / "AI"
+        kb.mkdir()
+        (kb / "260101 窗口内双候选文章标题甲.md").write_text(_normal_txt(), encoding="utf-8")
+        (kb / "260101 窗口内双候选文章标题甲 - 副本.md").write_text(WIDGET_ONLY_TXT, encoding="utf-8")
+        assert saver.verify_saved_content(days=30) == 0
+        assert "篇异常" not in capsys.readouterr().out
 
 
 class TestReclaimSkipsNearEmpty:
@@ -407,3 +547,38 @@ class TestReclaimSkipsNearEmpty:
         out = capsys.readouterr().out
         assert "正文近空" in out and "不回收" in out
         assert '"near_empty_skipped": 1' in out
+
+    def test_image_post_still_reclaimed(self, temp_db, tmp_path, monkeypatch, capsys):
+        """reclaim 层图片豁免（≥2 图放行）：简街形状图片帖应**照常回收**——
+        豁免口径三层一致（12-09 评审：变异「仅 reclaim 禁豁免/退化为要求 fm」
+        曾全量存活，无专门断言「reclaim 层图片帖应回收」的用例）"""
+        vault = tmp_path / "Vault"
+        clip_dir = vault / "Clippings"
+        (vault / "AI").mkdir(parents=True)
+        clip_dir.mkdir()
+        monkeypatch.setattr(saver, "VAULT_DIR", vault)
+        monkeypatch.setattr(saver, "CLIPPINGS_DIR", clip_dir)
+        import reclaim_clippings as rc
+        monkeypatch.setattr(rc, "VAULT_DIR", vault)
+        monkeypatch.setattr(rc, "CLIPPINGS_DIR", clip_dir)
+        from ima_common import init_database
+        init_database()
+        con = sqlite3.connect(temp_db)
+        con.execute(
+            "INSERT INTO articles (url, title, knowledge_base, status, obsidian_saved) "
+            "VALUES ('https://mp.weixin.qq.com/s?__biz=B&mid=M&idx=1&sn=SC', "
+            "'测试图片帖文章丙', 'AI', 'success', 0)")
+        con.commit()
+        con.close()
+        # 文件名=标题（reclaim 认领判据）：近空但 3 图 → 豁免放行
+        (clip_dir / "测试图片帖文章丙.md").write_text(IMAGE_POST_TXT, encoding="utf-8")
+
+        monkeypatch.setattr("sys.argv", ["reclaim_clippings.py", "--apply"])
+        rc.main()
+        con = sqlite3.connect(saver.DB_FILE)
+        saved = con.execute("SELECT obsidian_saved FROM articles WHERE title='测试图片帖文章丙'").fetchone()[0]
+        con.close()
+        assert saved == 1                                  # 图片帖被回收标 saved
+        assert not (clip_dir / "测试图片帖文章丙.md").exists()  # 已移入 KB
+        assert len(list((vault / "AI").glob("*.md"))) == 1
+        assert '"near_empty_skipped": 0' in capsys.readouterr().out

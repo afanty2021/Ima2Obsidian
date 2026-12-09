@@ -41,6 +41,31 @@ DB_FILE = Path(__file__).parent / "ima_articles.db"
 # AX / IDB 提取器与 ima_incremental_update 共用此单源常量，不得各写各的字面量。
 RESULT_PREFIX = "@@RESULT@@ "
 
+# 同一文章连续 empty_clip（落盘无正文）失败达此次数 → 移出待保存队列（终态）。
+# 阈值依据：确定性失败（渲染失败/持续空壳）换轮重试大概率复现，无限重试只会
+# 每轮烧 2 次剪藏 + ~60s 轮询预算、触发熔断与 17:10 兜底槽重跑、调度器永久
+# exit 1——3 次（约一天半的双槽）足以排除偶发，之后该人工介入就人工介入。
+# 只计 empty_clip：popup_missing/file_not_found 是环境问题（锁屏/未落盘），
+# 换轮自愈，不该终态。恢复：DELETE FROM saver_failures WHERE article_id=<id>;
+SAVE_FAILURE_TERMINAL_AFTER = 3
+
+# saver 每篇文章的连续保存失败计数表（终态机制的存储；saver 侧 record/clear，
+# saver 与 update 侧的待保存查询同口径排除）。独立的表而非 saver_state 键值对：
+# 队列排除要用 SQL 子查询按 article_id 关联，键值对得拆字符串键，可读性差。
+SAVER_FAILURES_DDL = """CREATE TABLE IF NOT EXISTS saver_failures (
+    article_id INTEGER PRIMARY KEY,
+    consecutive INTEGER NOT NULL DEFAULT 0,
+    last_signature TEXT,
+    last_failed_at TEXT
+)"""
+
+
+def ensure_saver_failures_table(conn):
+    """saver_failures 幂等建表。老库没有这张表时自愈——saver/调度侧所有触及该表
+    的函数都先调它，不依赖 init_database 的调用顺序（saver 子进程可能独立跑在
+    任何旧库上）。"""
+    conn.execute(SAVER_FAILURES_DDL)
+
 
 def find_cliclick():
     """定位可执行的 cliclick，兼容 launchd 缺少 Homebrew PATH 的环境。
@@ -510,6 +535,8 @@ def init_database():
                 value TEXT NOT NULL
             )
         """)
+        # 连续保存失败计数（终态机制）——见上方 SAVER_FAILURES_DDL 注释
+        c.execute(SAVER_FAILURES_DDL)
         # 向后兼容：对已有数据库添加缺失的列
         for col, type_def in [
             ("obsidian_saved", "INTEGER DEFAULT 0"),

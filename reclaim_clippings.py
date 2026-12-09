@@ -228,7 +228,10 @@ def main():
             if _near_empty_body_hit(content):
                 # 近空正文旁路（2026-12-09）：渲染失败剪藏 frontmatter 满值、source
                 # 有值，空壳判据不命中——回收=把「正文只有 widget/chrome」标 saved。
-                # 同样留 Clippings 不回收，由 saver 守卫路径摘壳+就地重试处置。
+                # 同样留 Clippings 不回收。**无人自动清理**：saver 守卫只看 60s 认领
+                # 窗口内的落盘文件，晚到近空文件滑出窗口后三层都够不着、会无限滞留
+                # （12-09 评审 MIN-2 实证：Clippings/48小时用NotebookLM….md）——
+                # 按本函数的「不回收」打印清单由运维处置（删/移 .trash/手工重剪）。
                 near_empty_skipped.append(f)
                 print(f"  {'→' if args.apply else '[DRY]'} ⛔ 正文近空（去噪 "
                       f"{_near_empty_body_chars(content)} 字/{_body_image_count(content)} 图 < "

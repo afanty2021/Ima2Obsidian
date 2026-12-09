@@ -61,6 +61,7 @@ from ima_common import (
     CUA_DRIVER, is_daemon_running,
     get_save_wall_cooldown_remaining, set_save_wall_cooldown,
     SAVE_WALL_COOLDOWN_MINUTES,
+    SAVE_FAILURE_TERMINAL_AFTER, ensure_saver_failures_table,
     cua_call,
 )
 
@@ -132,9 +133,12 @@ VERIFY_SHELL_MAX_BYTES = 200
 # 救）；漏放后果 = 假 saved 静默丢内容——方向失败安全，取 130。
 NEAR_EMPTY_BODY_MIN_CHARS = 130
 # 图片豁免（2026-12-09 用户拍板）：内容在图里的合法图片帖不拦——简街篇实证（原文即
-# 两张图，网页与 vault 内容一致、剪藏忠实，去噪正文仅 36 字但 3 图）。真渲染失败页
-# 图片同样渲染不出，产物 0-1 图，不会被豁免漏放；漏放面仅剩「渲染失败但部分图正常」
-# （图 CDN 独立于正文渲染），该形状 saved 后用户可见性更好（简街即用户接受的形状）。
+# 两张图，网页与 vault 内容一致、剪藏忠实，去噪正文仅 36 字但 3 图）。
+# **已知代价（2026-12-09 评审 IMP-1，生产样本证伪初版前提）**：渲染失败产物的图数
+# 并非 0-1 图——.trash 里的 Gromov 篇（71 字/7 图）与渲染失败同签名，只是图 CDN
+# 独立于正文渲染、部分图正常。凡「去噪 <130 字且 ≥2 图」的渲染失败剪藏都会被豁免
+# 漏放（守卫/对账/reclaim 三层同时失明）——用户已接受该漏放以换取图片帖可达。
+# 缓解：--verify-content 把这类文件列信息级清单（不计异常、不改退出码）供人工复核。
 NEAR_EMPTY_BODY_MIN_IMAGES = 2
 # 微信剪藏尾部 chrome 与赞赏 widget 高频短语（≥2 字，全文子串剔除后再计数）：
 # 渲染失败文件正文常 100% 由这些短语构成（粗心≠大意 16 字、迁移页 64 字）；正常正文
@@ -337,8 +341,15 @@ def sanitize_filename(title: str) -> str:
 # ==================== 数据库 ====================
 
 def get_unsaved_articles(limit: int, kb: str = None):
+    """待保存队列（id 升序）。连续 empty_clip 失败达 SAVE_FAILURE_TERMINAL_AFTER
+    次的文章已移出（saver_failures 终态机制，与 get_stats / update 侧
+    count_unsaved_articles 同口径）——确定性失败无限重试只烧预算，恢复靠人工
+    DELETE 计数行。"""
     with closing(sqlite3.connect(DB_FILE)) as conn:
+        ensure_saver_failures_table(conn)
         c = conn.cursor()
+        terminal_excl = ("AND id NOT IN (SELECT article_id FROM saver_failures "
+                         "WHERE consecutive >= ?)",)
         if kb:
             # 按知识库过滤，避免把其他 KB 的文章存进 --des 指定的文件夹
             c.execute("""
@@ -348,9 +359,10 @@ def get_unsaved_articles(limit: int, kb: str = None):
                   AND status = 'success'
                   AND url LIKE '%mp.weixin.qq.com%'
                   AND knowledge_base = ?
+                  {0}
                 ORDER BY id ASC
                 LIMIT ?
-            """, (kb, limit))
+            """.format(terminal_excl[0]), (kb, SAVE_FAILURE_TERMINAL_AFTER, limit))
         else:
             c.execute("""
                 SELECT id, url, title, knowledge_base, published_date
@@ -358,14 +370,66 @@ def get_unsaved_articles(limit: int, kb: str = None):
                 WHERE (obsidian_saved = 0 OR obsidian_saved IS NULL)
                   AND status = 'success'
                   AND url LIKE '%mp.weixin.qq.com%'
+                  {0}
                 ORDER BY id ASC
                 LIMIT ?
-            """, (limit,))
+            """.format(terminal_excl[0]), (SAVE_FAILURE_TERMINAL_AFTER, limit))
         rows = c.fetchall()
     # published_date：提取阶段（IDB 缓存）可能已写入，供 save_one_article 页面日期
     # 落空时兜底命名（页面真日期 > DB 日期 > 今日）
     return [{"id": r[0], "url": r[1], "title": r[2], "kb": r[3], "published_date": r[4]}
             for r in rows]
+
+
+def record_empty_clip_failure(article_id: int) -> int:
+    """该文章的连续 empty_clip 失败计数 +1（终态机制的写入端，main 循环在
+    empty_clip 签名失败时调用），返回累计连续次数。成功保存/删除时由
+    clear_save_failure 清零。UPDATE-then-INSERT 而非 UPSERT：不挑 SQLite 版本。"""
+    ts = now_saved_at()
+    with closing(sqlite3.connect(DB_FILE)) as conn:
+        ensure_saver_failures_table(conn)
+        c = conn.cursor()
+        c.execute(
+            "UPDATE saver_failures SET consecutive = consecutive + 1, "
+            "last_signature = 'empty_clip', last_failed_at = ? WHERE article_id = ?",
+            (ts, article_id),
+        )
+        if c.rowcount == 0:
+            c.execute(
+                "INSERT INTO saver_failures "
+                "(article_id, consecutive, last_signature, last_failed_at) "
+                "VALUES (?, 1, 'empty_clip', ?)",
+                (article_id, ts),
+            )
+        conn.commit()
+        c.execute("SELECT consecutive FROM saver_failures WHERE article_id = ?",
+                  (article_id,))
+        return c.fetchone()[0]
+
+
+def clear_save_failure(article_id: int):
+    """清空该文章的连续失败计数（保存成功 / 标记删除时调用，终态机制复位）。"""
+    with closing(sqlite3.connect(DB_FILE)) as conn:
+        ensure_saver_failures_table(conn)
+        conn.execute("DELETE FROM saver_failures WHERE article_id = ?", (article_id,))
+        conn.commit()
+
+
+def get_terminal_save_failures():
+    """连续失败达终态阈值的全部文章（id 升序）——运行开始时的醒目日志数据源。
+
+    返回 (article_id, title, kb, consecutive, last_failed_at) 列表；标题取不到
+    （文章行已被清理）时 title/kb 为 None，仍列出以便人工处置。"""
+    with closing(sqlite3.connect(DB_FILE)) as conn:
+        ensure_saver_failures_table(conn)
+        rows = conn.execute(
+            "SELECT f.article_id, a.title, a.knowledge_base, f.consecutive, "
+            "       f.last_failed_at "
+            "FROM saver_failures f LEFT JOIN articles a ON a.id = f.article_id "
+            "WHERE f.consecutive >= ? ORDER BY f.article_id",
+            (SAVE_FAILURE_TERMINAL_AFTER,),
+        ).fetchall()
+    return rows
 
 
 def mark_saved(article_id: int, published_date: str = None):
@@ -412,29 +476,35 @@ def mark_deleted(article_id: int):
 
 def get_stats(kb: str = None):
     """
-    返回 {total, saved, unsaved, deleted}。
+    返回 {total, saved, unsaved, deleted, terminal}。
 
-    unsaved 直接用与 get_unsaved_articles 完全相同的 WHERE 计算，
+    unsaved 直接用与 get_unsaved_articles 完全相同的 WHERE 计算（含终态排除——
+    连续失败达 SAVE_FAILURE_TERMINAL_AFTER 的文章不在待保存队列里），
     避免 max(0, total-saved) 在 obsidian_saved 出现非 {0,1,NULL} 异常值时
     与实际可被处理的文章数分叉（导致 stats 显示有待保存但 main 取不到文章）。
+    terminal 单独给出移出队列的文章数，main 显示为独立行（不与 unsaved 混算）。
     """
     with closing(sqlite3.connect(DB_FILE)) as conn:
+        ensure_saver_failures_table(conn)
         c = conn.cursor()
         where = "WHERE status = 'success' AND url LIKE '%mp.weixin.qq.com%'"
         params = []
         if kb:
             where += " AND knowledge_base = ?"
             params.append(kb)
+        terminal_excl = ("AND id NOT IN (SELECT article_id FROM saver_failures "
+                         "WHERE consecutive >= ?)", SAVE_FAILURE_TERMINAL_AFTER)
         c.execute(f"SELECT COUNT(*) FROM articles {where}", params)
         total = c.fetchone()[0]
         # saved 与 total 同口径（都过滤 status+url，可选 kb）
         c.execute(f"SELECT COUNT(*) FROM articles {where} AND obsidian_saved = 1", params)
         saved = c.fetchone()[0]
         # unsaved 必须与 get_unsaved_articles 同口径：
-        # (obsidian_saved = 0 OR obsidian_saved IS NULL)，避免异常值导致分叉
+        # (obsidian_saved = 0 OR obsidian_saved IS NULL) + 终态排除，避免异常值导致分叉
         c.execute(
-            f"SELECT COUNT(*) FROM articles {where} AND (obsidian_saved = 0 OR obsidian_saved IS NULL)",
-            params,
+            f"SELECT COUNT(*) FROM articles {where} "
+            f"AND (obsidian_saved = 0 OR obsidian_saved IS NULL) {terminal_excl[0]}",
+            params + [terminal_excl[1]],
         )
         unsaved = c.fetchone()[0]
         # deleted：status='deleted'（永久不可恢复，含发布者删除/违规/屏蔽）。与 total 同
@@ -446,7 +516,13 @@ def get_stats(kb: str = None):
             params,
         )
         deleted = c.fetchone()[0]
-    return {"total": total, "saved": saved, "unsaved": unsaved, "deleted": deleted}
+        # terminal：连续 empty_clip 失败达阈值被移出队列的文章数（全库口径，
+        # 不随 kb 过滤——main 的醒目日志按全库列，提示跨库的滞留）
+        c.execute("SELECT COUNT(*) FROM saver_failures WHERE consecutive >= ?",
+                  (SAVE_FAILURE_TERMINAL_AFTER,))
+        terminal = c.fetchone()[0]
+    return {"total": total, "saved": saved, "unsaved": unsaved, "deleted": deleted,
+            "terminal": terminal}
 
 
 # ==================== 浏览器自动化 ====================
@@ -692,7 +768,8 @@ def trigger_clipper_and_save(mods: list):
 # 最近一次失败签名（save_one_article 各失败路径写入，主循环熔断读取）：
 #   popup_missing  = 剪藏器弹窗未出现（快捷键/扩展/击键送达问题）
 #   file_not_found = 触发成功但 Vault 未落盘（Obsidian/Clipper 连接问题）
-#   empty_clip     = 落盘为空壳（frontmatter 全空、正文未写入，Web Clipper 偶发负载丢失）
+#   empty_clip     = 落盘无正文（空壳 frontmatter 全空 / 近空正文渲染失败签名，
+#                    守卫已摘除；参与熔断与连续失败终态计数）
 #   exception      = 未预期异常（main 的 except 分支写入）
 _LAST_FAILURE_SIGNATURE = "unknown"
 
@@ -912,10 +989,11 @@ def _print_failure_remediation(signature):
             "      剪藏器弹窗 Settings 中 Vault 连接是否指向本机 Vault"
         ),
         "empty_clip": (
-            "剪藏落盘为空壳（frontmatter 全空、正文未写入，Web Clipper 偶发负载丢失）→\n"
-            "      本轮已就地重试一次，仍失败则文章保持未保存下轮自动重试；连续熔断说明\n"
-            "      扩展/Obsidian 组合持续异常：检查 Obsidian 是否打开目标 Vault、剪藏器\n"
-            "      Vault 连接与扩展版本（定时链路已固定 clipper 模式，可临时改 quick 对比）"
+            "落盘无正文（空壳或渲染失败近空，守卫已摘除并就地重试一次）→\n"
+            "      渲染失败页重剪大概率拿到完整正文，仍连续熔断说明系统性异常：\n"
+            "      检查 Obsidian 是否打开目标 Vault、剪藏器 Vault 连接与扩展版本\n"
+            "      （定时链路已固定 clipper 模式；quick 模式 ⌥⇧O 会被中文输入法拦截，\n"
+            "      勿改 quick 对比——对比结果只反映输入法不反映扩展）"
         ),
         "exception": "查看上方错误信息",
     }
@@ -1636,6 +1714,18 @@ def _yaml_scalar_empty(raw: str) -> bool:
     return v == "" or v in _YAML_EMPTY_SCALARS
 
 
+def _frontmatter_source_empty(fm_text: str) -> bool:
+    """frontmatter 文本里 source 键是否「语义为空」：键缺失 / 裸空 / 引号包空 /
+    null / ~ / 块指示符都算空；引号内是显式字符串（`"null"` 有值，复查 Minor-6）。
+
+    单源供两处共用（空壳宽判据 + 近空处置闸），保证「有 source 值」的口径不漂移。
+    [ \\t] 限键后同行空白：\\s* 会跨行吃掉换行后匹配到下一字段首字符，把空 source
+    误判为有值（写守卫时踩过的坑）。
+    """
+    m_src = re.search(r'^source:[ \t]*(.*)$', fm_text, re.MULTILINE)
+    return m_src is None or _yaml_scalar_empty(m_src.group(1))
+
+
 def _empty_clip_shell_hit(txt: str) -> bool:
     """空壳剪藏**宽判据**（只用于阻止认领，不用于物理处置）：frontmatter source
     语义为空 且 剥 frontmatter 后正文过短。
@@ -1654,12 +1744,9 @@ def _empty_clip_shell_hit(txt: str) -> bool:
     fm = re.match(r'^---\s*\n(.*?)\n---', txt, re.DOTALL)
     if not fm:
         return False
-    # 取 source 整行值交 _yaml_scalar_empty 判空（[ \t] 限键后同行空白：
-    # \s* 会跨行吃掉换行后匹配到下一字段首字符，把空 source 误判为有值）
-    m_src = re.search(r'^source:[ \t]*(.*)$', fm.group(1), re.MULTILINE)
-    source_empty = m_src is None or _yaml_scalar_empty(m_src.group(1))
     body_text = txt[fm.end():]
-    return source_empty and len(body_text.strip()) < EMPTY_CLIP_BODY_MIN_CHARS
+    return (_frontmatter_source_empty(fm.group(1))
+            and len(body_text.strip()) < EMPTY_CLIP_BODY_MIN_CHARS)
 
 
 def _empty_clip_shell_strict(txt: str) -> bool:
@@ -1710,8 +1797,9 @@ def _body_image_count(txt: str) -> int:
     """剥 frontmatter 后正文的内容图数量（`![]()` 图片语法计数，无 frontmatter 按原文计）。
 
     图片豁免用（2026-12-09 简街实证：原文即图片帖、剪藏忠实，去噪正文仅 36 字
-    但 3 图——图 ≥ NEAR_EMPTY_BODY_MIN_IMAGES 视为图片帖放行）。真渲染失败页
-    图片同样渲染不出，产物 0-1 图，不会被豁免漏放。
+    但 3 图——图 ≥ NEAR_EMPTY_BODY_MIN_IMAGES 视为图片帖放行）。
+    已知代价：渲染失败产物图数不定（生产实证 0-7 图，Gromov 71 字/7 图），
+    ≥2 图的渲染失败剪藏会被豁免漏放——用户接受的取舍，详见常量注释。
     """
     txt = txt.removeprefix("\ufeff")
     fm = re.match(r'^---\s*\n(.*?)\n---', txt, re.DOTALL)
@@ -1726,7 +1814,8 @@ def _near_empty_body_hit(txt: str) -> bool:
     「HTML 有内容但浏览器渲染不出正文」签名（2026-12-09 粗心 16 字/0 图）：
     frontmatter 满值、source 有值，_empty_clip_shell_hit 宽判据（要求 source 空）
     必不命中 → 旧链路直接 mark_saved。图片豁免（同日用户拍板）：内容在图里的
-    合法图片帖不拦——简街 36 字/3 图实证；真渲染失败页图片同样渲染不出（0-1 图）。
+    合法图片帖不拦——简街 36 字/3 图实证；渲染失败产物图数不定（生产实证 0-7 图），
+    ≥2 图即漏放——用户接受的已知代价（详见 NEAR_EMPTY_BODY_MIN_IMAGES 注释）。
     要求有 frontmatter：剪藏产物恒有；无 fm 的用户手写笔记不判（守卫不碰）。
     对账口径不要求 fm（DB 标 saved 而文件无 fm 且近空正是异常），但同样过图片豁免。
     调用方须保证宽判据已先行短路（70B 全空壳走空壳严判据处置——保 I-1 语义）。
@@ -1739,14 +1828,16 @@ def _near_empty_body_hit(txt: str) -> bool:
 
 # 守卫打印去重（单次 run 内）：歧义分支的守卫在落盘轮询里逐迭代重跑（~16 次/轮），
 # 同一文件不去重会把「疑似空壳跳过认领」刷屏 30+ 行（复查 Minor-3）。跨 run 因进程
-# 重启不持久化，与 _DEBUG_BODY_LEN_SEEN 同设计选择。
+# 重启不持久化，与 _DEBUG_BODY_LEN_SEEN 同设计选择。键用完整路径而非文件名：
+# 同 run 内同名第二份产物（如就地重试的第二个 Untitled.md，落在不同目录）各有
+# 明细行（12-09 评审 MIN-4），同路径的逐迭代重跑仍只打一次。
 _SHELL_GUARD_REPORTED: Set[str] = set()
 
 
-def _print_shell_guard_once(name: str, line: str) -> None:
-    """同一文件名的守卫处置/跳过说明每次 run 只打印一次；行为（返回值）不受影响。"""
-    if name not in _SHELL_GUARD_REPORTED:
-        _SHELL_GUARD_REPORTED.add(name)
+def _print_shell_guard_once(path_key: str, line: str) -> None:
+    """同一文件的守卫处置/跳过说明每次 run 只打印一次；行为（返回值）不受影响。"""
+    if path_key not in _SHELL_GUARD_REPORTED:
+        _SHELL_GUARD_REPORTED.add(path_key)
         print(line)
 
 
@@ -1774,15 +1865,18 @@ def _block_if_empty_clip_shell(md_file: Path) -> bool:
     if _empty_clip_shell_hit(txt):
         # 空壳分支优先：70B 全空壳按七键严判据处置，不走近空分支（保 I-1 语义）
         if not _empty_clip_shell_strict(txt):
-            _print_shell_guard_once(md_file.name,
+            _print_shell_guard_once(str(md_file),
                 f"    ⚠️ 疑似空壳但模板七键不全（防误删不处置），本轮跳过认领: {md_file.name[:50]}")
             return True
         shell_desc = "空壳剪藏（frontmatter 全空、正文未写入）"
     elif _near_empty_body_hit(txt):
         fm = re.match(r'^---\s*\n(.*?)\n---', txt.removeprefix("\ufeff"), re.DOTALL)
-        if not re.search(r'^source:', fm.group(1), re.MULTILINE):
-            _print_shell_guard_once(md_file.name,
-                f"    ⚠️ 正文近空但无 source 键（疑手写短笔记不处置），本轮跳过认领: {md_file.name[:50]}")
+        # 处置闸与宽判据同一 source 口径（_frontmatter_source_empty 单源）：键缺失
+        # 或值为空（裸 `source:` 空键）都算「没有可信剪藏来源」→ 疑手写笔记/残稿，
+        # 只跳认领绝不动文件（12-09 评审探针 B：裸空键旧实现会被误判成剪藏形状摘除）
+        if _frontmatter_source_empty(fm.group(1)):
+            _print_shell_guard_once(str(md_file),
+                f"    ⚠️ 正文近空但无 source 值（疑手写短笔记不处置），本轮跳过认领: {md_file.name[:50]}")
             return True
         shell_desc = (f"正文近空（去噪 {_near_empty_body_chars(txt)} 字/"
                       f"{_body_image_count(txt)} 图，低于 {NEAR_EMPTY_BODY_MIN_CHARS}字"
@@ -1795,12 +1889,12 @@ def _block_if_empty_clip_shell(md_file: Path) -> bool:
         trash.mkdir(exist_ok=True)
         dst = _non_conflicting_path(trash / md_file.name, md_file)
         md_file.rename(dst)
-        _print_shell_guard_once(md_file.name,
+        _print_shell_guard_once(str(md_file),
             f"    ⚠️ {shell_desc}：已移入 .trash {md_file.name[:50]}")
     except OSError as e:
         # 摘除失败：文件留在原地（60s 后自然滑出认领窗口），但本篇必须按 empty_clip
         # 失败待重试，绝不能把已知空壳认领进 KB
-        _print_shell_guard_once(md_file.name,
+        _print_shell_guard_once(str(md_file),
             f"    ⚠️ {shell_desc}移入 .trash 失败（{e}），本轮不认领: {md_file.name[:50]}")
     _SHELL_CLIP_REMOVED = True
     return True
@@ -2248,14 +2342,6 @@ def save_one_article(
 
 # ==================== 对账：已存文章内容完整性 ====================
 
-def _read_md_safe(path: Path) -> str:
-    """读 md 文本，OSError → 空串（对账守卫按「内容缺失」自然放行/不误报 IO 抖动）。"""
-    try:
-        return path.read_text(encoding="utf-8", errors="ignore")
-    except OSError:
-        return ""
-
-
 def verify_saved_content(days: int = VERIFY_CONTENT_WINDOW_DAYS) -> int:
     """对账近期已存文章的 vault 文件完整性（缺失 / 空壳 / 正文近空）。报告式：只打印不改 DB。
 
@@ -2265,6 +2351,7 @@ def verify_saved_content(days: int = VERIFY_CONTENT_WINDOW_DAYS) -> int:
     与守卫同口径判据兜底）。标题匹配用去符号 token 归一
     ——文件名中 |"/: 等已净化为 -，朴素子串匹配会把合法文件误报为缺失。
     只读连接（mode=ro）：报告式只打印，不改 DB、缺库也不创建空文件。
+    另列「近空但 ≥2 图」的图片豁免信息级清单（不计异常、不影响退出码，评审 IMP-1）。
     返回异常文章数；DB 不可读返回 -1（main 映射为退出码 2，评审 M-6）。
     """
     cutoff = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%S")
@@ -2303,6 +2390,7 @@ def verify_saved_content(days: int = VERIFY_CONTENT_WINDOW_DAYS) -> int:
         index.append((_tok(p.stem), p, size))
 
     anomalies = []  # (id, kb, title, 说明)
+    image_exempt = []  # (id, kb, title, 字数, 图数) 近空但 ≥2 图被豁免的（信息级清单）
     no_title_ids = []  # 标题归一后为空，无法匹配（M-6：显式报告而非静默跳过）
     for id_, title, kb in rows:
         t = _tok(title)
@@ -2323,13 +2411,26 @@ def verify_saved_content(days: int = VERIFY_CONTENT_WINDOW_DAYS) -> int:
                 # 而文件无 fm 且正文近空（存量实测：王蔷篇纯图片堆 0 字）正是异常。
                 # 图片豁免与守卫同口径：≥2 图的图片帖（简街 36 字/3 图）是合法
                 # 剪藏，不报
-                best_txt = _read_md_safe(best_path)
+                try:
+                    best_txt = best_path.read_text(encoding="utf-8", errors="ignore")
+                except OSError as e:
+                    # 读失败按异常报（fail-loud），不折叠成空串冒充「近空 0 字/0 图」
+                    # 误导运维方向——那是 IO 问题不是渲染失败（12-09 评审 MIN-1：
+                    # 旧 _read_md_safe 的 docstring 与行为相反）
+                    anomalies.append((id_, kb, title, f"文件无法读取（{e}）"))
+                    continue
                 n = _near_empty_body_chars(best_txt)
                 m = _body_image_count(best_txt)
                 if n < NEAR_EMPTY_BODY_MIN_CHARS and m < NEAR_EMPTY_BODY_MIN_IMAGES:
                     anomalies.append((id_, kb, title,
                                       f"正文近空（去噪 {n} 字/{m} 图 < "
                                       f"{NEAR_EMPTY_BODY_MIN_CHARS}字·{NEAR_EMPTY_BODY_MIN_IMAGES}图阈值）"))
+                elif n < NEAR_EMPTY_BODY_MIN_CHARS:
+                    # 图片豁免的信息级可见性（评审 IMP-1）：近空但 ≥2 图的已存文件
+                    # 里，渲染失败剪藏（Gromov 71 字/7 图）与合法图片帖（简街 36 字/
+                    # 3 图）同形状、无法自动区分——不计异常、不改退出码，只列清单
+                    # 供「日后自行取舍」
+                    image_exempt.append((id_, kb, title, n, m))
 
     print(f"\n对账：最近 {days} 天已保存文章 × vault 文件完整性（{len(rows)} 篇）")
     if anomalies:
@@ -2341,6 +2442,12 @@ def verify_saved_content(days: int = VERIFY_CONTENT_WINDOW_DAYS) -> int:
         print(f"  UPDATE articles SET obsidian_saved=0, obsidian_saved_at=NULL WHERE id IN ({ids});")
     else:
         print("✅ 全部文章都能在 vault 找到非空壳文件")
+    if image_exempt:
+        print(f"\nℹ️ {len(image_exempt)} 篇近空但 ≥{NEAR_EMPTY_BODY_MIN_IMAGES} 图"
+              f"（图片帖豁免，未计入异常——渲染失败剪藏与图片帖同形状无法自动区分，"
+              f"供自行取舍）：")
+        for id_, kb, title, n, m in image_exempt:
+            print(f"  [{kb}] id={id_} {title[:44]} — 去噪 {n} 字/{m} 图")
     if no_title_ids:
         print(f"⚠️ {len(no_title_ids)} 篇标题归一后为空，无法匹配文件（跳过）: "
               f"id={', '.join(map(str, no_title_ids))}")
@@ -2375,7 +2482,8 @@ def main():
     parser.add_argument("--skip-preflight", action="store_true",
                         help="跳过环境预检（扩展安装/启用/快捷键/输入法）")
     parser.add_argument("--verify-content", action="store_true",
-                        help="对账模式：报告窗口期内已存文章的缺失/空壳文件（不保存、不改 DB；"
+                        help="对账模式：报告窗口期内已存文章的缺失/空壳/正文近空文件，"
+                             "另列近空但图片豁免的信息级清单（不保存、不改 DB；"
                              "退出码 0=干净 1=有异常 2=DB 不可读）")
     parser.add_argument(
         "--human-in-loop", action="store_true",
@@ -2475,6 +2583,8 @@ def main():
     print(f"  微信文章总数: {stats['total']}")
     print(f"  已保存到 Obsidian: {stats['saved']}")
     print(f"  待保存: {stats['unsaved']}")
+    if stats.get("terminal"):
+        print(f"  ⛔ 移出队列(连续保存失败): {stats['terminal']} 篇")
     if stats.get("deleted"):
         print(f"  已删除(永久跳过): {stats['deleted']}")
     print(f"\nObsidian Vault: {VAULT_DIR}")
@@ -2509,6 +2619,19 @@ def main():
         print(f"ℹ️  待保存 {stats_before['unsaved']} 篇 > 本轮节流上限 {MAX_SAVE_PER_RUN} 篇"
               f"（防微信风控），剩余 {stats_before['unsaved'] - len(articles)} 篇留待下轮")
     print(f"\n本次处理: {len(articles)} 篇\n")
+
+    # 终态机制的醒目出口：连续 empty_clip 失败被移出队列的文章每次运行都列出
+    # （全库口径，不限 --kb）——移出后它们不再产生失败/告警，唯一的提醒在这里；
+    # 全静默的话被漏放的文章就再无自动信号（12-09 评审 I-3）
+    terminal_rows = get_terminal_save_failures()
+    if terminal_rows:
+        print(f"⛔ 以下文章连续 ≥{SAVE_FAILURE_TERMINAL_AFTER} 次保存失败（empty_clip），"
+              f"已移出待保存队列，不再自动重试：")
+        for _aid, _t, _kb, _n, _at in terminal_rows:
+            print(f"   id={_aid} [{_kb}] {(_t or '?')[:40]}（连续 {_n} 次，最近 {_at}）")
+        print("   人工确认 vault 文件正文完整后恢复入队：")
+        print("   DELETE FROM saver_failures WHERE article_id=<id>;")
+        print()
 
     if not args.dry_run:
         print("请确保:")
@@ -2557,6 +2680,8 @@ def main():
                 if not args.dry_run:
                     # 今日兜底值不得覆盖 DB 里提取阶段写入的真实日期（见 published_date_for_mark）
                     mark_saved(article["id"], published_date=published_date_for_mark(date_str, article))
+                    # 保存成功 → 连续失败计数复位（终态机制，2026-12-09 I-3）
+                    clear_save_failure(article["id"])
                 saved_count += 1
                 print(f"    ✅ 完成")
                 breaker.record_success()
@@ -2565,6 +2690,7 @@ def main():
                 # 永久不可恢复页（发布者删除/违规/屏蔽）：永久跳过，不计 failed（避免触发上游告警）
                 if not args.dry_run:
                     mark_deleted(article["id"])
+                    clear_save_failure(article["id"])  # 计数行随终局一并清掉（卫生）
                 deleted_count += 1
                 print(f"    🗑️  已删除（标记 status='deleted' 永久跳过）")
                 breaker.record_success()  # 确定性结局，重置熔断计数
@@ -2572,6 +2698,16 @@ def main():
             else:  # failed
                 failed_count += 1
                 print(f"    ❌ 失败")
+                # 终态计数（2026-12-09 I-3）：确定性失败（empty_clip）跨 run 累计，
+                # 达阈值起移出待保存队列。只计 empty_clip——popup_missing/
+                # file_not_found 是环境问题，换轮自愈，不该把文章推向终态。
+                if _LAST_FAILURE_SIGNATURE == "empty_clip" and not args.dry_run:
+                    _consec = record_empty_clip_failure(article["id"])
+                    if _consec >= SAVE_FAILURE_TERMINAL_AFTER:
+                        print(f"    ⛔ 该文章已连续 {_consec} 次 empty_clip 失败，"
+                              f"移出待保存队列（终态）。")
+                        print(f"       恢复：DELETE FROM saver_failures "
+                              f"WHERE article_id={article['id']};")
                 # 验证墙熔断（先于通用熔断：2 < 3 次即止损，且须写跨运行冷却）——
                 # 滑块拼图自动化解不了，继续开页只会喂风控、可能延长标记期
                 if _LAST_FAILURE_SIGNATURE == "verify_page_stuck":
@@ -2625,6 +2761,8 @@ def main():
                   f"冷却未生效，下轮保存仍会尝试")
     print(f"  本次已删除: {deleted_count} 篇")
     print(f"  剩余待保存: {stats['unsaved']}")
+    if stats.get("terminal"):
+        print(f"  ⛔ 移出队列(连续失败): {stats['terminal']} 篇（见上方清单与恢复 SQL）")
     if stats.get("deleted"):
         print(f"  累计已删除(永久跳过): {stats['deleted']} 篇")
 

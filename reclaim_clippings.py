@@ -28,7 +28,8 @@ from ima_common import now_saved_at
 from ima_obsidian_saver import (
     DB_FILE, VAULT_DIR, CLIPPINGS_DIR,
     sanitize_filename, extract_date_from_content,
-    _empty_clip_shell_hit,
+    _empty_clip_shell_hit, _near_empty_body_hit, _near_empty_body_chars,
+    _body_image_count, NEAR_EMPTY_BODY_MIN_CHARS, NEAR_EMPTY_BODY_MIN_IMAGES,
 )
 
 
@@ -164,6 +165,7 @@ def main():
 
         matched, no_match, no_folder, conflict = [], [], [], []
         shell_skipped = []  # 空壳剪藏：正文从未落盘，回收=把「无正文」标成已保存（评审 I-2）
+        near_empty_skipped = []  # 近空正文：渲染失败签名，同上（2026-12-09）
         claimed_article_ids = set()  # 一篇文章只回收一次
 
         for f in clip_files:
@@ -221,6 +223,16 @@ def main():
                 # 供运维清理。
                 shell_skipped.append(f)
                 print(f"  {'→' if args.apply else '[DRY]'} ⛔ 空壳剪藏（source 空 + 正文 <100 字），"
+                      f"不回收: {f.name[:46]}")
+                continue
+            if _near_empty_body_hit(content):
+                # 近空正文旁路（2026-12-09）：渲染失败剪藏 frontmatter 满值、source
+                # 有值，空壳判据不命中——回收=把「正文只有 widget/chrome」标 saved。
+                # 同样留 Clippings 不回收，由 saver 守卫路径摘壳+就地重试处置。
+                near_empty_skipped.append(f)
+                print(f"  {'→' if args.apply else '[DRY]'} ⛔ 正文近空（去噪 "
+                      f"{_near_empty_body_chars(content)} 字/{_body_image_count(content)} 图 < "
+                      f"{NEAR_EMPTY_BODY_MIN_CHARS}字·{NEAR_EMPTY_BODY_MIN_IMAGES}图阈值，疑页面渲染失败），"
                       f"不回收: {f.name[:46]}")
                 continue
             content_date = extract_date_from_content(content)
@@ -342,6 +354,7 @@ def main():
     print(f"目标已存在，跳过避免覆盖: {len(conflict)}")
     print(f"批量错乱副本跳过（md5 去重）: {len(batch_corrupt_skipped)}")
     print(f"空壳剪藏跳过（source 空 + 正文 <100 字，留 Clippings）: {len(shell_skipped)}")
+    print(f"正文近空跳过（去噪 <{NEAR_EMPTY_BODY_MIN_CHARS} 字且图 <{NEAR_EMPTY_BODY_MIN_IMAGES}，留 Clippings）: {len(near_empty_skipped)}")
     if args.apply:
         print(f"实际移动文件: {moved} | 标记已保存: {marked}")
         # dead-letter 汇总：commit/异常回滚时若有 rename 也失败，必须明确提示
@@ -360,6 +373,7 @@ def main():
         "conflict": len(conflict),
         "batch_corrupt_skipped": len(batch_corrupt_skipped),
         "shell_skipped": len(shell_skipped),
+        "near_empty_skipped": len(near_empty_skipped),
         "rollback_failures": [(str(d), str(s), str(e)) for d, s, e in rollback_failures],
         "aborted": aborted_reason,
     }

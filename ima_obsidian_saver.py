@@ -121,6 +121,36 @@ EMPTY_CLIP_TEMPLATE_KEYS = ("title", "source", "author", "published", "created",
 # 对账「疑似空壳」的文件大小上限（字节）：生产空壳实测 70B，正常剪藏不可能这么小
 # （<200B 即垃圾，SAVER.md §3.2）。提为常量防文档与代码漂移（复查 Minor-5）
 VERIFY_SHELL_MAX_BYTES = 200
+# 近空正文阈值：剥 frontmatter、剔图片/HTML/链接标记/md 标记/空白、再剔微信剪藏尾部
+# chrome 与赞赏 widget 短语后，正文字符数低于此且内容图不足 NEAR_EMPTY_BODY_MIN_IMAGES
+# 张 → 近空壳。「HTML 有内容但浏览器渲染不出正文」签名（2026-12-09 生产粗心≠大意
+# 16 字/0 图；存量同形态 ~20 例 0~123 字）——这类文件 frontmatter 满值、source 有值，
+# 现有空壳宽严判据全放行 → mark_saved 假保存。
+# 阈值依据（全 vault 3410 篇按同一去噪口径实测）：坏样本最高 123，最短真短文 140
+# （Invest/260327 大漠独狼 140、260514 149、260326 167、小蓝本 194 均为连贯第一人称
+# 正文）。真短文误伤后果 = 摘壳+就地重试一次、仍短则失败留队列+日志显式告警（可人工
+# 救）；漏放后果 = 假 saved 静默丢内容——方向失败安全，取 130。
+NEAR_EMPTY_BODY_MIN_CHARS = 130
+# 图片豁免（2026-12-09 用户拍板）：内容在图里的合法图片帖不拦——简街篇实证（原文即
+# 两张图，网页与 vault 内容一致、剪藏忠实，去噪正文仅 36 字但 3 图）。真渲染失败页
+# 图片同样渲染不出，产物 0-1 图，不会被豁免漏放；漏放面仅剩「渲染失败但部分图正常」
+# （图 CDN 独立于正文渲染），该形状 saved 后用户可见性更好（简街即用户接受的形状）。
+NEAR_EMPTY_BODY_MIN_IMAGES = 2
+# 微信剪藏尾部 chrome 与赞赏 widget 高频短语（≥2 字，全文子串剔除后再计数）：
+# 渲染失败文件正文常 100% 由这些短语构成（粗心≠大意 16 字、迁移页 64 字）；正常正文
+# 引用这些词只少数字符，对阈值判定影响可忽略。不剔则 chrome 尾巴 ~50 字会统一抬高
+# 所有文件计数，压缩坏真两区的间距。
+_CLIPPER_CHROME_PHRASES = (
+    # 赞赏 widget
+    "微信扫一扫赞赏作者", "赠予作者", "喜欢作者", "其它金额", "最低赞赏",
+    "赞赏金额", "暂无作品", "作品",
+    # 页面 chrome
+    "轻点两下取消赞", "轻点两下取消在看", "轻点两下取消推荐",
+    "在小说阅读器读本章", "去阅读", "向上滑动看下一个", "继续滑动看下一个",
+    "微信扫一扫", "使用小程序", "预览时标签不可点", "不喜欢", "知道了",
+    "分享", "留言", "收藏", "听过", "视频", "小程序",
+    "微信扫一扫关注该公众号",
+)
 # --verify-content 对账窗口：只查近期已存文章（全量回溯无必要且拖慢）
 VERIFY_CONTENT_WINDOW_DAYS = 30
 
@@ -1653,6 +1683,60 @@ def _empty_clip_shell_strict(txt: str) -> bool:
     return all(_yaml_scalar_empty(values[k]) for k in EMPTY_CLIP_TEMPLATE_KEYS)
 
 
+def _strip_md_noise(body: str) -> str:
+    """正文去结构噪声：图片 / HTML 标签 / md 标记 / 空白，链接保留锚文本，再全文
+    剔除微信剪藏尾部 chrome 与赞赏 widget 短语。返回「可见正文字符」串供计数。"""
+    s = re.sub(r'!\[[^\]]*\]\([^)]*\)', '', body)          # ![alt](url) 图片
+    s = re.sub(r'\[([^\]]*)\]\([^)]*\)', r'\1', s)          # [text](url) 链接留文字
+    s = re.sub(r'<[^>]+>', '', s)                            # <iframe …> 等 HTML 标签
+    s = re.sub(r'[*_~`>#|]+', '', s)                         # md 标记字符
+    s = re.sub(r'\s+', '', s)
+    for ph in _CLIPPER_CHROME_PHRASES:
+        s = s.replace(ph, '')
+    return s
+
+
+def _near_empty_body_chars(txt: str) -> int:
+    """剥 frontmatter 后的去噪正文字符数（无 frontmatter 按原文计）。
+
+    --verify-content 对账复用（报告里带出字数），守卫判定走 _near_empty_body_hit。
+    """
+    txt = txt.removeprefix("\ufeff")
+    fm = re.match(r'^---\s*\n(.*?)\n---', txt, re.DOTALL)
+    return len(_strip_md_noise(txt[fm.end():] if fm else txt))
+
+
+def _body_image_count(txt: str) -> int:
+    """剥 frontmatter 后正文的内容图数量（`![]()` 图片语法计数，无 frontmatter 按原文计）。
+
+    图片豁免用（2026-12-09 简街实证：原文即图片帖、剪藏忠实，去噪正文仅 36 字
+    但 3 图——图 ≥ NEAR_EMPTY_BODY_MIN_IMAGES 视为图片帖放行）。真渲染失败页
+    图片同样渲染不出，产物 0-1 图，不会被豁免漏放。
+    """
+    txt = txt.removeprefix("\ufeff")
+    fm = re.match(r'^---\s*\n(.*?)\n---', txt, re.DOTALL)
+    body = txt[fm.end():] if fm else txt
+    return len(re.findall(r'!\[[^\]]*\]\([^)]*\)', body))
+
+
+def _near_empty_body_hit(txt: str) -> bool:
+    """近空正文判据：有 frontmatter，且（去噪正文 < NEAR_EMPTY_BODY_MIN_CHARS 字
+    且内容图 < NEAR_EMPTY_BODY_MIN_IMAGES 张）。
+
+    「HTML 有内容但浏览器渲染不出正文」签名（2026-12-09 粗心 16 字/0 图）：
+    frontmatter 满值、source 有值，_empty_clip_shell_hit 宽判据（要求 source 空）
+    必不命中 → 旧链路直接 mark_saved。图片豁免（同日用户拍板）：内容在图里的
+    合法图片帖不拦——简街 36 字/3 图实证；真渲染失败页图片同样渲染不出（0-1 图）。
+    要求有 frontmatter：剪藏产物恒有；无 fm 的用户手写笔记不判（守卫不碰）。
+    对账口径不要求 fm（DB 标 saved 而文件无 fm 且近空正是异常），但同样过图片豁免。
+    调用方须保证宽判据已先行短路（70B 全空壳走空壳严判据处置——保 I-1 语义）。
+    """
+    if not re.match(r'^---\s*\n(.*?)\n---', txt.removeprefix("\ufeff"), re.DOTALL):
+        return False
+    return (_near_empty_body_chars(txt) < NEAR_EMPTY_BODY_MIN_CHARS
+            and _body_image_count(txt) < NEAR_EMPTY_BODY_MIN_IMAGES)
+
+
 # 守卫打印去重（单次 run 内）：歧义分支的守卫在落盘轮询里逐迭代重跑（~16 次/轮），
 # 同一文件不去重会把「疑似空壳跳过认领」刷屏 30+ 行（复查 Minor-3）。跨 run 因进程
 # 重启不持久化，与 _DEBUG_BODY_LEN_SEEN 同设计选择。
@@ -1667,13 +1751,17 @@ def _print_shell_guard_once(name: str, line: str) -> None:
 
 
 def _block_if_empty_clip_shell(md_file: Path) -> bool:
-    """空壳守卫：宽判据命中 → 阻止认领（返回 True）；严判据命中 → 另移入 vault
-    .trash 并置 _SHELL_CLIP_REMOVED（save_one_article 终局按 empty_clip 失败 +
-    就地重试一次）。OSError（读失败）→ False，按非空壳走正常认领。
+    """无正文剪藏守卫：空壳（frontmatter 全空）+ 近空正文（渲染失败签名）双判据。
+
+    宽判据 _empty_clip_shell_hit 或近空判据 _near_empty_body_hit 命中 → 阻止认领
+    （返回 True）；对应处置条件（严判据 / frontmatter 有 source 键）命中 → 另移入
+    vault .trash 并置 _SHELL_CLIP_REMOVED（save_one_article 终局按 empty_clip 失败
+    + 就地重试一次）。OSError（读失败）→ False，按非空壳走正常认领。
 
     评审 I-1/M-3 收口：
     - 宽严分离——宽判据会命中「无 source 键 + 短正文」的用户手写笔记，那种文件
-      只跳过认领（60s 认领窗口自然过期，不影响后续轮询），绝不动文件；
+      只跳过认领（60s 认领窗口自然过期，不影响后续轮询），绝不动文件；近空分支
+      同构：source 键存在（剪藏产物恒带）才物理处置，无 source 键只跳认领；
     - 物理处置改移 .trash（Obsidian 删除文件的默认去处；认领扫描与
       --verify-content 都不看 .trash），不再 unlink；
     - 移动失败也置旗标并阻止认领——绝不回落成认领改名（旧行为会 mark_saved，
@@ -1683,12 +1771,24 @@ def _block_if_empty_clip_shell(md_file: Path) -> bool:
         txt = md_file.read_text(encoding="utf-8", errors="ignore")
     except OSError:
         return False
-    if not _empty_clip_shell_hit(txt):
+    if _empty_clip_shell_hit(txt):
+        # 空壳分支优先：70B 全空壳按七键严判据处置，不走近空分支（保 I-1 语义）
+        if not _empty_clip_shell_strict(txt):
+            _print_shell_guard_once(md_file.name,
+                f"    ⚠️ 疑似空壳但模板七键不全（防误删不处置），本轮跳过认领: {md_file.name[:50]}")
+            return True
+        shell_desc = "空壳剪藏（frontmatter 全空、正文未写入）"
+    elif _near_empty_body_hit(txt):
+        fm = re.match(r'^---\s*\n(.*?)\n---', txt.removeprefix("\ufeff"), re.DOTALL)
+        if not re.search(r'^source:', fm.group(1), re.MULTILINE):
+            _print_shell_guard_once(md_file.name,
+                f"    ⚠️ 正文近空但无 source 键（疑手写短笔记不处置），本轮跳过认领: {md_file.name[:50]}")
+            return True
+        shell_desc = (f"正文近空（去噪 {_near_empty_body_chars(txt)} 字/"
+                      f"{_body_image_count(txt)} 图，低于 {NEAR_EMPTY_BODY_MIN_CHARS}字"
+                      f"·{NEAR_EMPTY_BODY_MIN_IMAGES}图阈值，疑页面渲染失败）")
+    else:
         return False
-    if not _empty_clip_shell_strict(txt):
-        _print_shell_guard_once(md_file.name,
-            f"    ⚠️ 疑似空壳但模板七键不全（防误删不处置），本轮跳过认领: {md_file.name[:50]}")
-        return True
     global _SHELL_CLIP_REMOVED
     trash = VAULT_DIR / ".trash"
     try:
@@ -1696,12 +1796,12 @@ def _block_if_empty_clip_shell(md_file: Path) -> bool:
         dst = _non_conflicting_path(trash / md_file.name, md_file)
         md_file.rename(dst)
         _print_shell_guard_once(md_file.name,
-            f"    ⚠️ 空壳剪藏（frontmatter 全空、正文未写入）：已移入 .trash {md_file.name[:50]}")
+            f"    ⚠️ {shell_desc}：已移入 .trash {md_file.name[:50]}")
     except OSError as e:
         # 摘除失败：文件留在原地（60s 后自然滑出认领窗口），但本篇必须按 empty_clip
         # 失败待重试，绝不能把已知空壳认领进 KB
         _print_shell_guard_once(md_file.name,
-            f"    ⚠️ 空壳剪藏移入 .trash 失败（{e}），本轮不认领: {md_file.name[:50]}")
+            f"    ⚠️ {shell_desc}移入 .trash 失败（{e}），本轮不认领: {md_file.name[:50]}")
     _SHELL_CLIP_REMOVED = True
     return True
 
@@ -2105,7 +2205,7 @@ def save_one_article(
         # 只需 ~30s。仅 empty_clip、仅一次。重试用**新快照**：旧空壳已移 .trash，
         # 两次触发的产物不会互成歧义；原 existing_files 保留给下方 purge（清首触发
         # 的本轮新增垃圾）。
-        print("    ⚠️ 空壳剪藏（正文未写入）已摘除，就地重试一次...")
+        print("    ⚠️ 无正文剪藏（空壳/近空）已摘除，就地重试一次...")
         retry_existing = _snapshot_claimable_files()
         activate_browser(browser_app)
         if _fire_clipper(browser_app, mode, shortcut_mods):
@@ -2123,7 +2223,7 @@ def save_one_article(
             # 空壳剪藏已摘除且重试仍未认领到真文件：按 empty_clip 失败，文章保持
             # 未保存下轮自动重试（重试触发失败时签名已是 popup_missing，不覆盖）。
             if _LAST_FAILURE_SIGNATURE != "popup_missing":
-                print("    ⚠️ 空壳剪藏重试后仍未落盘，本篇按失败处理待重试")
+                print("    ⚠️ 无正文剪藏（空壳/近空）重试后仍未落盘，本篇按失败处理待重试")
                 _LAST_FAILURE_SIGNATURE = "empty_clip"
         else:
             folder_info = f"{target_folder}/" if target_folder else ""
@@ -2148,11 +2248,21 @@ def save_one_article(
 
 # ==================== 对账：已存文章内容完整性 ====================
 
-def verify_saved_content(days: int = VERIFY_CONTENT_WINDOW_DAYS) -> int:
-    """对账近期已存文章的 vault 文件完整性（缺失 / 空壳）。报告式：只打印不改 DB。
+def _read_md_safe(path: Path) -> str:
+    """读 md 文本，OSError → 空串（对账守卫按「内容缺失」自然放行/不误报 IO 抖动）。"""
+    try:
+        return path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return ""
 
-    覆盖守卫管不到的两类静默丢失：文件落盘后被删除/移走（2026-12-08 id=4114：
-    DB 已保存、全 vault 无文件），以及历史空壳残留。标题匹配用去符号 token 归一
+
+def verify_saved_content(days: int = VERIFY_CONTENT_WINDOW_DAYS) -> int:
+    """对账近期已存文章的 vault 文件完整性（缺失 / 空壳 / 正文近空）。报告式：只打印不改 DB。
+
+    覆盖守卫管不到的三类静默丢失：文件落盘后被删除/移走（2026-12-08 id=4114：
+    DB 已保存、全 vault 无文件），历史空壳残留，以及「文件不小但正文近空」的
+    渲染失败形态（2026-12-09 粗心≠大意 16 字/简街 36 字——>200B 逃过字节阈值，
+    与守卫同口径判据兜底）。标题匹配用去符号 token 归一
     ——文件名中 |"/: 等已净化为 -，朴素子串匹配会把合法文件误报为缺失。
     只读连接（mode=ro）：报告式只打印，不改 DB、缺库也不创建空文件。
     返回异常文章数；DB 不可读返回 -1（main 映射为退出码 2，评审 M-6）。
@@ -2199,11 +2309,27 @@ def verify_saved_content(days: int = VERIFY_CONTENT_WINDOW_DAYS) -> int:
         if not t:
             no_title_ids.append(id_)
             continue
-        cands = [size for tok_, _, size in index if tok_ and (t in tok_ or tok_ in t)]
+        cands = [(p, size) for tok_, p, size in index if tok_ and (t in tok_ or tok_ in t)]
         if not cands:
             anomalies.append((id_, kb, title, "文件缺失"))
-        elif max(cands) < VERIFY_SHELL_MAX_BYTES:
-            anomalies.append((id_, kb, title, f"疑似空壳（最大同名文件 {max(cands)}B）"))
+        else:
+            best_path, best_size = max(cands, key=lambda c: c[1])
+            if best_size < VERIFY_SHELL_MAX_BYTES:
+                anomalies.append((id_, kb, title, f"疑似空壳（最大同名文件 {best_size}B）"))
+            else:
+                # 空壳字节阈值抓不到的「渲染失败」形态：文件不小但正文近空
+                # （2026-12-09 粗心≠大意 16 字/0 图，>200B 逃脱旧对账）。
+                # 对账不要求 frontmatter（守卫侧要求，保护手写笔记）：DB 标 saved
+                # 而文件无 fm 且正文近空（存量实测：王蔷篇纯图片堆 0 字）正是异常。
+                # 图片豁免与守卫同口径：≥2 图的图片帖（简街 36 字/3 图）是合法
+                # 剪藏，不报
+                best_txt = _read_md_safe(best_path)
+                n = _near_empty_body_chars(best_txt)
+                m = _body_image_count(best_txt)
+                if n < NEAR_EMPTY_BODY_MIN_CHARS and m < NEAR_EMPTY_BODY_MIN_IMAGES:
+                    anomalies.append((id_, kb, title,
+                                      f"正文近空（去噪 {n} 字/{m} 图 < "
+                                      f"{NEAR_EMPTY_BODY_MIN_CHARS}字·{NEAR_EMPTY_BODY_MIN_IMAGES}图阈值）"))
 
     print(f"\n对账：最近 {days} 天已保存文章 × vault 文件完整性（{len(rows)} 篇）")
     if anomalies:

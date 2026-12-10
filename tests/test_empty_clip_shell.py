@@ -249,7 +249,8 @@ class TestShellGuardWideVsStrict:
 
     def test_ambiguity_skip_print_reported_once_per_run(self, tmp_path, monkeypatch, capsys):
         """复查 Minor-3：歧义宽判据文件逐轮轮询重跑守卫，跳过说明只打印一次（防刷屏）；
-        「新文件中处置 N 个」摘要同样只在首轮带出。行为不受影响：每轮都跳过认领。"""
+        「守卫介入 N 个」摘要同样只在首轮带出（INF-1 措辞：介入=处置或跳过）。
+        行为不受影响：每轮都跳过认领。"""
         _, clippings = _make_vault(tmp_path, monkeypatch)
         note = clippings / "歧义疑似壳随手记.md"
         note.write_text("---\ntags: []\n---\n" + "记" * 40, encoding="utf-8")
@@ -263,7 +264,7 @@ class TestShellGuardWideVsStrict:
             assert renamed is False
         out = capsys.readouterr().out
         assert out.count("疑似空壳但模板七键不全") == 1
-        assert out.count("新文件中处置") == 1
+        assert out.count("守卫介入") == 1
         assert note.exists()  # 只跳认领，文件绝不动
 
 

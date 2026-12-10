@@ -293,7 +293,7 @@ class TestShellGuardNearEmptyBranch:
         assert saver._SHELL_CLIP_REMOVED is True
         # 歧义分支：两个守卫处置各一行 + 汇总行
         assert out.count("已移入 .trash") == 2
-        assert "新文件中处置 2 个空壳/疑似空壳" in out
+        assert "守卫介入 2 个空壳/疑似空壳" in out
 
     def test_ambiguous_same_named_half_shells_each_reported(self, tmp_path, monkeypatch, capsys):
         """N-2（12-10 复查）：cs1 半壳跳过行同键要求——两份**同名**半壳（不同目录）
@@ -353,6 +353,26 @@ class TestShellGuardNearEmptyBranch:
         assert out.count("移入 .trash 失败") == 2
         assert (clippings / "Untitled.md").exists()
         assert (vault / "Untitled.md").exists()
+
+    def test_same_dir_two_named_shells_each_reported(self, tmp_path, monkeypatch, capsys):
+        """INF-2（12-10 三查）：去重键必须区分到**文件名粒度**——同目录两份
+        不同名半壳（Web Clipper ' 1' 去重后缀的真实形状）走歧义分支各打一行
+        明细；键回退目录的近邻变异（parent 类，MUT-N2-parent-cs1 曾全量存活）
+        被本用例击杀。保护路径不动文件。"""
+        vault, clippings = _make_vault(tmp_path, monkeypatch)
+        (clippings / "Untitled.md").write_text(HALF_SHELL_TXT, encoding="utf-8")
+        (clippings / "Untitled 1.md").write_text(HALF_SHELL_TXT, encoding="utf-8")
+        renamed, _ = saver.find_and_rename_in_vault(
+            LONG_TITLE, "260101", existing_files=set(),
+            target_folder="AI", require_stable=True,
+        )
+        out = capsys.readouterr().out
+        assert renamed is False
+        assert saver._SHELL_CLIP_REMOVED is False
+        assert out.count("疑似空壳但模板七键不全") == 2
+        assert "守卫介入 2 个空壳/疑似空壳" in out
+        assert (clippings / "Untitled.md").exists()
+        assert (clippings / "Untitled 1.md").exists()
 
     def test_real_file_still_claimed(self, tmp_path, monkeypatch):
         vault, clippings = _make_vault(tmp_path, monkeypatch)

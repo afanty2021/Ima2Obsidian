@@ -2104,7 +2104,7 @@ def find_and_rename_in_vault(
                     acted.append(f.name[:40])
             # 去重后「见上行」只在真有新说明时才带出（复查 Minor-3），否则纯重复
             if acted and len(_SHELL_GUARD_REPORTED) > reported_before:
-                print(f"    ⚠️ 新文件中处置 {len(acted)} 个空壳/疑似空壳（见上行），其余仍不自动认领")
+                print(f"    ⚠️ 守卫介入 {len(acted)} 个空壳/疑似空壳（处置或跳过，明细见上行），其余仍不自动认领")
             elif not acted:
                 print(f"    ⚠️  发现 {len(new_files)} 个新文件，无法确定本文对应文件，跳过自动重命名")
             return False, None

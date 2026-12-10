@@ -165,7 +165,7 @@
 
 近空/空壳失败是**按文章确定性复现**的：队列按 id 升序无重试上限，一篇卡死 = 每个时槽都告警（调度器 `total_failed>0` 即 exit 1）、17:10 槽见残留必重跑、每轮烧 2 次剪藏 + ~60s 轮询预算并扣 12 页共享预算。为此加终态机制：
 
-- **计数**：`empty_clip` 签名失败一次计一次（`saver_failures` 表，`record_empty_clip_failure`）；保存成功、标记删除或 **reclaim 救回**即清零（复查 F-3：救回后由 reclaim 在 commit 成功后按救回 id 清行——独立事务，失败退化为残留行、由 saver 侧下次保存成功兜底清零）。只计 `empty_clip`——`popup_missing`/`file_not_found` 是环境问题（锁屏/未落盘），换轮自愈，不该把文章推向终态。
+- **计数**：`empty_clip` 签名失败一次计一次（`saver_failures` 表，`record_empty_clip_failure`）；保存成功、标记删除或 **reclaim 救回**即清零（复查 F-3：救回后由 reclaim 在 commit 成功后按救回 id 清行——独立事务，失败退化为残留行、**需人工 DELETE 清理**：救回后文章已 saved 永不回队列，saver 主循环的清零轮不到它；12-10 复查 N-1）。只计 `empty_clip`——`popup_missing`/`file_not_found` 是环境问题（锁屏/未落盘），换轮自愈，不该把文章推向终态。
 - **移出**：连续达 `SAVE_FAILURE_TERMINAL_AFTER`（3）次，该文章从所有待保存查询消失（saver `get_unsaved_articles`/`get_stats` 与 update 侧 `count_unsaved_articles` 同口径排除）——17:10 门控不再被它判「有残留」，预算不再被它扣。
 - **醒目日志**（移出后唯一的自动信号，每次运行都打印、全库口径不限 `--kb`；队列只剩终态文章、`unsaved==0` 早退时也照常打印——清单在早退返回**之前**，复查 F-1）：
   `⛔ 以下文章连续 ≥3 次保存失败（empty_clip），已移出待保存队列…` + 逐篇 id/库/标题/次数 + 恢复 SQL。

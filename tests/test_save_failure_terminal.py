@@ -202,11 +202,20 @@ class TestReclaimRescueClearsCounter:
             "VALUES (?,?,?,?,?)",
             (ARTICLE["url"], ARTICLE["title"], "AI", "success", 0),
         )
+        # N-3（12-10 复查）对照文章：同为终态但**无滞留文件**（不会被救回）——
+        # 钉住 DELETE 的 WHERE 范围：救回清行只许清被救回的 id，不许清全表
+        con.execute(
+            "INSERT INTO articles (url, title, knowledge_base, status, obsidian_saved) "
+            "VALUES (?,?,?,?,?)",
+            ("https://mp.weixin.qq.com/s?__biz=B&mid=M&idx=1&sn=T2",
+             "终态测试文章乙", "AI", "success", 0),
+        )
         con.commit()
         con.close()
         for _ in range(SAVE_FAILURE_TERMINAL_AFTER):
             saver.record_empty_clip_failure(1)
-        assert saver.get_stats()["terminal"] == 1  # 前置：已是终态
+            saver.record_empty_clip_failure(2)
+        assert saver.get_stats()["terminal"] == 2  # 前置：双终态
 
         vault = tmp_path / "Vault"
         clip = vault / "Clippings"
@@ -222,12 +231,18 @@ class TestReclaimRescueClearsCounter:
 
         assert reclaim_clippings.main() == 0
 
-        # 文件救回 + DB 标 saved + 失败行清零（terminal 统计归零）
+        # 文件救回 + DB 标 saved + 被救回行清零；对照文章行必须原样保留
         assert (vault / "AI" / "260102 终态测试文章甲.md").exists()
         con = sqlite3.connect(temp_db)
         saved = con.execute("SELECT obsidian_saved FROM articles WHERE id=1").fetchone()[0]
+        unsaved2 = con.execute("SELECT obsidian_saved FROM articles WHERE id=2").fetchone()[0]
+        kept = con.execute("SELECT consecutive FROM saver_failures WHERE article_id=2").fetchone()
         n = con.execute("SELECT COUNT(*) FROM saver_failures").fetchone()[0]
         con.close()
         assert saved == 1
-        assert n == 0
-        assert saver.get_stats()["terminal"] == 0
+        assert unsaved2 == 0                       # 对照文章未被救回
+        assert kept == (SAVE_FAILURE_TERMINAL_AFTER,)  # 对照行原样保留（WHERE 范围）
+        assert n == 1                              # 全表只剩对照行
+        stats = saver.get_stats()
+        assert stats["terminal"] == 1
+        assert stats["unsaved"] == 0               # 对照文章同为终态，队列口径本就排除它

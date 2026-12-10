@@ -352,8 +352,10 @@ def main():
                     # 复查 F-3：救回 = 重新保存成功，此前攒下的 empty_clip 失败计数
                     # （乃至已终态移出队列）必须清零——否则残留行让醒目清单/terminal
                     # 统计永远挂着已救回的文章。独立事务：此处失败只退化为本修复前
-                    # 的行为（行残留，saver 侧保存成功时兜底清零），不影响本次回收。
-                    # 表可能不存在（saver 新版从未运行过）→ ensure 幂等建表后 DELETE。
+                    # 的行为（行残留，需人工 DELETE——救回后文章 obsidian_saved=1
+                    # 永不回队列，saver 主循环的清零轮不到它；12-10 复查 N-1），
+                    # 不影响本次回收。表可能不存在（saver 新版从未运行过）→
+                    # ensure 幂等建表后 DELETE。
                     if rescued_ids:
                         try:
                             ensure_saver_failures_table(conn)
@@ -364,7 +366,7 @@ def main():
                             )
                             conn.commit()
                         except sqlite3.Error as e:
-                            print(f"  ⚠️ 清理 saver_failures 失败（残留行待 saver 下次成功清零）: {e}")
+                            print(f"  ⚠️ 清理 saver_failures 失败（残留行需人工 DELETE 清理）: {e}")
             # 注意：commit 成功后若发生 BaseException，让其在汇总前正常传播，
             # 文件保留在 KB（与已提交的 DB 一致），避免永久孤儿
 

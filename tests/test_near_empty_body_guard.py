@@ -89,6 +89,9 @@ NOTE_NO_SOURCE_TXT = '---\ntitle: "随手长记足够长"\ntags: []\n---\n' + _N
 # `^source:` 只查键存在，裸空键会被误判成剪藏形状摘除）
 NOTE_BARE_SOURCE_TXT = ('---\ntitle: "随手长记足够长"\nsource:\ntags: []\n---\n'
                         + _NOTE_BODY_117)
+# 半壳（title 有值余七键全空）：宽判据命中、严判据不命中 → 保护跳过不处置
+HALF_SHELL_TXT = ('---\ntitle: "半壳剪藏标题足够长"\nsource:\nauthor:\npublished:\n'
+                  'created:\ndescription:\ntags:\n---\n')
 
 
 @pytest.fixture(autouse=True)
@@ -291,6 +294,65 @@ class TestShellGuardNearEmptyBranch:
         # 歧义分支：两个守卫处置各一行 + 汇总行
         assert out.count("已移入 .trash") == 2
         assert "新文件中处置 2 个空壳/疑似空壳" in out
+
+    def test_ambiguous_same_named_half_shells_each_reported(self, tmp_path, monkeypatch, capsys):
+        """N-2（12-10 复查）：cs1 半壳跳过行同键要求——两份**同名**半壳（不同目录）
+        走歧义分支，保护跳过行各打一次明细；键回退文件名的单点变异被本用例击杀。
+        半壳保护路径不处置不动文件（flag 保持 False）。"""
+        vault, clippings = _make_vault(tmp_path, monkeypatch)
+        (clippings / "Untitled.md").write_text(HALF_SHELL_TXT, encoding="utf-8")
+        (vault / "Untitled.md").write_text(HALF_SHELL_TXT, encoding="utf-8")
+        renamed, _ = saver.find_and_rename_in_vault(
+            LONG_TITLE, "260101", existing_files=set(),
+            target_folder="AI", require_stable=True,
+        )
+        out = capsys.readouterr().out
+        assert renamed is False
+        assert saver._SHELL_CLIP_REMOVED is False
+        assert out.count("疑似空壳但模板七键不全") == 2
+        assert (clippings / "Untitled.md").exists()   # 保护路径：原地保留
+        assert (vault / "Untitled.md").exists()
+
+    def test_ambiguous_same_named_notes_each_reported(self, tmp_path, monkeypatch, capsys):
+        """N-2：cs2 无 source 值跳过行同键要求——两份**同名**手写笔记形状（不同
+        目录）各打一次「正文近空但无 source 值」明细，保护路径不动文件"""
+        vault, clippings = _make_vault(tmp_path, monkeypatch)
+        (clippings / "Untitled.md").write_text(NOTE_NO_SOURCE_TXT, encoding="utf-8")
+        (vault / "Untitled.md").write_text(NOTE_NO_SOURCE_TXT, encoding="utf-8")
+        renamed, _ = saver.find_and_rename_in_vault(
+            LONG_TITLE, "260101", existing_files=set(),
+            target_folder="AI", require_stable=True,
+        )
+        out = capsys.readouterr().out
+        assert renamed is False
+        assert saver._SHELL_CLIP_REMOVED is False
+        assert out.count("正文近空但无 source 值") == 2
+        assert (clippings / "Untitled.md").exists()
+        assert (vault / "Untitled.md").exists()
+
+    def test_ambiguous_same_named_dispose_failure_each_reported(self, tmp_path, monkeypatch, capsys):
+        """N-2：cs4 移 .trash 失败行同键要求——两份**同名**待处置产物在 rename
+        全败时各打一次「移入 .trash 失败」明细（文件原地保留、旗标置真按
+        empty_clip 失败待重试）"""
+        import pathlib
+        vault, clippings = _make_vault(tmp_path, monkeypatch)
+        (clippings / "Untitled.md").write_text(RENDER_FAIL_TXT, encoding="utf-8")
+        (vault / "Untitled.md").write_text(RENDER_FAIL_TXT, encoding="utf-8")
+
+        def _boom(self, _target):
+            raise OSError("模拟 .trash 移动失败")
+
+        monkeypatch.setattr(pathlib.Path, "rename", _boom)
+        renamed, _ = saver.find_and_rename_in_vault(
+            LONG_TITLE, "260101", existing_files=set(),
+            target_folder="AI", require_stable=True,
+        )
+        out = capsys.readouterr().out
+        assert renamed is False
+        assert saver._SHELL_CLIP_REMOVED is True
+        assert out.count("移入 .trash 失败") == 2
+        assert (clippings / "Untitled.md").exists()
+        assert (vault / "Untitled.md").exists()
 
     def test_real_file_still_claimed(self, tmp_path, monkeypatch):
         vault, clippings = _make_vault(tmp_path, monkeypatch)

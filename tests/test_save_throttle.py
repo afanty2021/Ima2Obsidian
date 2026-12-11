@@ -115,15 +115,16 @@ class TestSaverCooldownSkip:
 
 class TestSaverPerRunCap:
     def test_backlog_capped_to_max_per_run(self, saver_env, capsys):
-        """积压 20 篇 + --limit 1300：只处理 MAX_SAVE_PER_RUN 篇，输出节流说明"""
-        articles = [_fake_article(i) for i in range(20)]
+        """积压（上限+8）篇 + --limit 1300：只处理 MAX_SAVE_PER_RUN 篇，输出节流说明。
+        积压量必须随上限走（>MAX_SAVE_PER_RUN），否则队列先耗尽测不到硬顶（12-11 上限 12→36 教训）"""
+        articles = [_fake_article(i) for i in range(sv.MAX_SAVE_PER_RUN + 8)]
 
         def fake_fetch(limit, kb=None):
             assert limit == sv.MAX_SAVE_PER_RUN, "--limit 应被上限收窄"
             return articles[:limit]
 
         with patch.object(sv, "get_unsaved_articles", side_effect=fake_fetch), \
-             patch.object(sv, "get_stats", return_value={"total": 20, "saved": 0, "unsaved": 20, "deleted": 0}), \
+             patch.object(sv, "get_stats", return_value={"total": len(articles), "saved": 0, "unsaved": len(articles), "deleted": 0}), \
              patch.object(sv, "save_one_article",
                           return_value=("saved", "260927")) as mock_save, \
              patch.object(sv, "mark_saved"):
@@ -132,7 +133,7 @@ class TestSaverPerRunCap:
         assert "节流上限" in capsys.readouterr().out
 
     def test_lower_limit_narrows_further(self, saver_env, monkeypatch):
-        """--limit 5 < 上限 12：按 5 处理（--limit 只能收窄）"""
+        """--limit 5 < 上限：按 5 处理（--limit 只能收窄）"""
         monkeypatch.setattr("sys.argv", [
             "ima_obsidian_saver.py", "--skip-preflight", "--skip-reclaim",
             "--limit", "5",
@@ -245,7 +246,7 @@ def upd_env(temp_db, tmp_path, monkeypatch):
 
 class TestUpdateSaveBudget:
     def test_budget_decrements_across_kbs(self, upd_env):
-        """预算跨库递减：12 → 12-(1+0)=11 → 10（按实际尝试页数扣）"""
+        """预算跨库递减：N → N-(1+0) → N-(1+0+1)（按实际尝试页数扣；断言全符号引用，上限值可调）"""
         upd_env.setattr("sys.argv", ["ima_incremental_update.py", "--kb", "AI", "Invest", "英语教与学"])
         budgets = []
 

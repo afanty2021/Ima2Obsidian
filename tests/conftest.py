@@ -157,6 +157,26 @@ def _stub_saver_execute_chrome_js(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _reset_saver_clipper_state(monkeypatch):
+    """测试不得继承上一用例遗留的 clipper 模块级状态（12-18 评审 Minor）。
+
+    背景：_ADD_BUTTON_CLICKED / _LAST_CLIPPER_POPUP / _SHELL_CLIP_REMOVED 都是
+    模块级状态，行为级用例（12-18 评审 I-1）直接驱动真实的
+    trigger_clipper_with_receipt/_fire_clipper 后，遗留值会让后续用例的
+    _reprobe_add_button 意外走「跳过补点」分支、或凭空多出就地重试。
+    测试内显式 setattr/monkeypatch 的写法不受影响（逐层还原）。
+    """
+    try:
+        import ima_obsidian_saver as sv
+    except ImportError:
+        return
+    monkeypatch.setattr(sv, "_ADD_BUTTON_CLICKED", False)
+    monkeypatch.setattr(sv, "_LAST_CLIPPER_POPUP", None)
+    monkeypatch.setattr(sv, "_SHELL_CLIP_REMOVED", False)
+    sv._SHELL_GUARD_REPORTED.clear()  # 守卫打印去重集合：跨用例清空，各用例独立成 run
+
+
+@pytest.fixture(autouse=True)
 def _stub_extractor_dead_page_probe(monkeypatch):
     """默认隔离提取器的微信拦截页探测（失败路径会调 list_windows/get_window_state）。
 

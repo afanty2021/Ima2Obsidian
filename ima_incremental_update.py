@@ -835,7 +835,7 @@ def save_to_obsidian(
     stderr_t.start()
 
     try:
-        proc.wait(timeout=1800)  # 30 分钟超时（13 篇正常 6-8 分钟，原 7200s 过长）
+        proc.wait(timeout=1800)  # 30 分钟超时（12-18 实测 ≥8 篇运行篇均中位 15.4s、最慢 22.4s/篇，36 篇外推 ~9-13 分钟余量充足；原 7200s 过长）
     except subprocess.TimeoutExpired:
         proc.kill()
         try:

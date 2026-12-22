@@ -645,3 +645,137 @@ class TestAxButtonPolling:
         with patch.object(saver, "_cua_call", side_effect=fake_cua):
             assert saver._ax_press_add_button({"pid": None, "window_id": None}) is False
         assert calls == []
+
+    def test_consecutive_hard_fails_abort_early(self, monkeypatch, capsys):
+        """12-18 根因修复：get_window_state 连续硬失败（exit 1 = window_id_not_found，
+        弹窗已关/渲染器 AX 已关）提前止损——该状态不可自愈，轮询只会烧满 30s 预算
+        刷屏 51-53 条/次（12-18 逐篇实测；生产风暴 12-10 起 6→53→104→188 条/轮）"""
+        monkeypatch.setattr(saver, "WAIT_AX_BUTTONS", 30.0)
+        clock = {"t": 0.0}
+        monkeypatch.setattr(saver.time, "time", lambda: clock["t"])
+        monkeypatch.setattr(saver.time, "sleep",
+                            lambda s: clock.__setitem__("t", clock["t"] + 0.5))
+        probes = {"n": 0}
+
+        def fake_cua(tool, params, timeout=15):
+            if tool == "get_window_state":
+                probes["n"] += 1
+                return None  # exit 1 硬失败（窗口不存在）
+            return {}
+
+        monkeypatch.setattr(saver, "_cua_call", fake_cua)
+        assert saver._ax_press_add_button({"pid": 1, "window_id": 2}) is False
+        # 达阈值即止损（3 次探测），不是 30s/0.5s=60 次；只烧 2 个轮询间隔
+        assert probes["n"] == saver.AX_POLL_HARD_FAIL_ABORT
+        assert clock["t"] == 1.0
+        out = capsys.readouterr().out
+        assert "硬失败" in out
+        assert "未就绪" not in out  # 止损原因须与预算超时可区分
+
+    def test_hard_fail_counter_resets_on_success(self, monkeypatch, capsys):
+        """成功读取即清零（12-18 评审 I-2）：失败×2 → 成功读 → 再失败×3 才止损——
+        删除清零的变异会在第 3 次探测（累计 3 连败）提前止损、探测数变 4，
+        本用例单测即可击杀，不依赖用例执行顺序"""
+        monkeypatch.setattr(saver, "WAIT_AX_BUTTONS", 30.0)
+        clock = {"t": 0.0}
+        monkeypatch.setattr(saver.time, "time", lambda: clock["t"])
+        monkeypatch.setattr(saver.time, "sleep",
+                            lambda s: clock.__setitem__("t", clock["t"] + 0.5))
+        probes = {"n": 0}
+
+        def fake_cua(tool, params, timeout=15):
+            if tool == "get_window_state":
+                probes["n"] += 1
+                return None if probes["n"] != 3 else {"elements": []}  # 仅第 3 次成功
+            return {}
+
+        monkeypatch.setattr(saver, "_cua_call", fake_cua)
+        assert saver._ax_press_add_button({"pid": 1, "window_id": 2}) is False
+        # 探测 1/2 失败 → 探测 3 成功清零 → 探测 4/5/6 连败达阈值止损
+        assert probes["n"] == 6
+        out = capsys.readouterr().out
+        assert "硬失败" in out
+        assert "未就绪" not in out  # 止损原因须与预算超时可区分
+
+    def test_hard_fail_counter_does_not_leak_across_calls(self, monkeypatch, capsys):
+        """计数是调用内局部状态（12-18 评审 I-2）：上一次调用的连败不构成本次的
+        「连续」——前次失败×2 后，本次首败不得直接止损。单用例内完成两次调用，
+        不依赖用例执行顺序"""
+        monkeypatch.setattr(saver, "WAIT_AX_BUTTONS", 1.0)
+        clock = {"t": 0.0}
+        monkeypatch.setattr(saver.time, "time", lambda: clock["t"])
+        monkeypatch.setattr(saver.time, "sleep",
+                            lambda s: clock.__setitem__("t", clock["t"] + 0.35))
+        probes = {"n": 0}
+        call = {"i": 0, "start": 0}
+        lead_fails = {0: 2, 1: 1}  # 每次调用开头安排的连败；其余探测给空树到超时
+
+        def fake_cua(tool, params, timeout=15):
+            if tool == "get_window_state":
+                probes["n"] += 1
+                k = probes["n"] - call["start"]  # 本次调用内的第几次探测
+                return None if k <= lead_fails[call["i"]] else {"elements": []}
+            return {}
+
+        monkeypatch.setattr(saver, "_cua_call", fake_cua)
+        popup = {"pid": 1, "window_id": 2}
+        assert saver._ax_press_add_button(popup) is False  # 连败×2 + 空树到超时
+        assert "硬失败" not in capsys.readouterr().out
+        call["i"], call["start"] = 1, probes["n"]
+        before = probes["n"]
+        assert saver._ax_press_add_button(popup) is False  # 首败 + 空树到超时
+        out = capsys.readouterr().out
+        # 泄漏变异：继承 2 + 本败 1 = 3 → 第一次探测即止损（日志翻车 + 探测数 1）
+        assert "硬失败" not in out
+        # 预算 1.0s、间隔 0.35s：探测 0/0.35/0.7/1.05 → 第 4 次探测后过预算
+        assert probes["n"] - before == 4
+
+    def test_non_dict_and_null_elements_tolerated_as_warming(self, monkeypatch, capsys):
+        """非 dict 返回与 elements:null 按「读不出按钮」继续等（12-18 评审 I-1 容错
+        回退）：旧码 (st or {}).get 容忍 falsy 非 dict（[]/""/0/false），改 is None
+        判断后曾回归成 AttributeError 炸轮询；elements 键缺失/None 同口径"""
+        monkeypatch.setattr(saver, "WAIT_AX_BUTTONS", 3.0)
+        clock = {"t": 0.0}
+        monkeypatch.setattr(saver.time, "time", lambda: clock["t"])
+        # 假 sleep 按真实入参前进：轮询间隔被改动的变异（如间隔加倍）会如实
+        # 反映到预算算术上，探测数断言才能钉住 WAIT_AX_BUTTONS_POLL
+        monkeypatch.setattr(saver.time, "sleep",
+                            lambda s: clock.__setitem__("t", clock["t"] + s))
+        shapes = [[], "", 0, False, {}, {"elements": None}]
+        probes = {"n": 0}
+
+        def fake_cua(tool, params, timeout=15):
+            if tool == "get_window_state":
+                i = probes["n"]
+                probes["n"] += 1
+                return shapes[i] if i < len(shapes) else {"elements": []}
+            return {}
+
+        monkeypatch.setattr(saver, "_cua_call", fake_cua)
+        assert saver._ax_press_add_button({"pid": 1, "window_id": 2}) is False
+        out = capsys.readouterr().out
+        assert "硬失败" not in out  # 非 dict 不计入硬失败（那是 None 专属）
+        assert "未就绪" in out  # 走预算超时路径，不得抛异常中断轮询
+        # 间隔 0.5、预算 3.0：探测时刻 0/0.5/…/3.0 → 第 7 次探测后过预算——
+        # 6 个异常形状全被消化；间隔加倍变异只剩 4 次探测，一并被本断言击杀
+        assert probes["n"] == 7
+
+    def test_empty_tree_is_warming_not_hard_fail(self, monkeypatch):
+        """空树 dict ≠ 硬失败：Chromium 渲染器 AX 预热中可自愈，必须继续等
+        （钉住止损分支与「每轮第 1 篇」回归修复的边界）"""
+        monkeypatch.setattr(saver, "WAIT_AX_BUTTONS", 1.0)
+        clock = {"t": 0.0}
+        monkeypatch.setattr(saver.time, "time", lambda: clock["t"])
+        monkeypatch.setattr(saver.time, "sleep",
+                            lambda s: clock.__setitem__("t", clock["t"] + 0.35))
+        probes = {"n": 0}
+
+        def fake_cua(tool, params, timeout=15):
+            if tool == "get_window_state":
+                probes["n"] += 1
+                return {"elements": []}  # 空树：预热中，可自愈
+            return {}
+
+        monkeypatch.setattr(saver, "_cua_call", fake_cua)
+        assert saver._ax_press_add_button({"pid": 1, "window_id": 2}) is False
+        assert probes["n"] == 4  # 与预算超时路径探测数一致（止损不介入）

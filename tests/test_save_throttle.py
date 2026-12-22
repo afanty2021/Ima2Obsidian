@@ -147,6 +147,11 @@ class TestSaverPerRunCap:
             sv.main()
         assert mock_save.call_count == 5
 
+    def test_saver_hard_cap_synced_with_update_budget(self):
+        """12-11 两处预算同步 12→36（1791ae9）：saver 硬顶与 update 跨库预算各自
+        成文，靠本断言防漂移——硬顶 > 预算会被调度截断批次，< 则浪费调度预算"""
+        assert sv.MAX_SAVE_PER_RUN == upd.SAVE_BUDGET_PER_UPDATE
+
 
 class TestSaverWallAbort:
     def test_wall_hits_abort_and_write_cooldown(self, saver_env, capsys):

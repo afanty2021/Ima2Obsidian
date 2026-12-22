@@ -107,6 +107,13 @@ WAIT_AX_BUTTONS = 30.0      # 弹窗 AX 按钮就绪等待：Chromium 每轮首�
                             # 连续两轮 12s 内未就绪、回车兜底救不回），放宽到 30s。就绪的弹窗首探即
                             # 中零开销，预算只在按钮真缺席时消耗
 WAIT_AX_BUTTONS_POLL = 0.5  # AX 按钮轮询间隔
+# get_window_state 连续硬失败止损阈值（_ax_press_add_button）：exit 1 多数对应
+# 窗口不存在（window_id_not_found，快速失败 ~0.5s/次）——弹窗已关闭或 Chromium
+# 渲染器 AX 已超时关闭；但并非唯一签名（12-17 17:11 弹窗存活仍连续 34 次 exit 1、
+# 5s 后回车落盘），两类都读不出按钮、轮询只会烧满 30s 预算刷屏。止损只是提前把
+# 控制权交回车兜底（回车不依赖 AX 树），不当作确定性死亡。阈值 3 ≈ 1.5s+ 持续
+# 失败才止损，容忍瞬时抖动（daemon 重启瞬间等）
+AX_POLL_HARD_FAIL_ABORT = 3
 CONSECUTIVE_FAIL_ABORT = 3  # 同签名连续失败熔断阈值（跳过剩余批次，避免整批空转）
 VERIFY_WALL_ABORT_THRESHOLD = 2  # verify_page_stuck 达此次数判定风控墙活跃，熔断并写冷却
 
@@ -784,6 +791,15 @@ _SHELL_CLIP_REMOVED = False
 # 每次触发前重置，quick 模式/非 Chrome 路径恒为 None）
 _LAST_CLIPPER_POPUP = None
 
+# 最近一次触发的弹窗 Add 按钮已 AX 点击成功（trigger_clipper_with_receipt 置位，
+# _fire_clipper 每次触发前重置——全模式单一重置点）。置位即弹窗已被消费关闭，
+# 「按钮迟到」不可能成立，补点前置跳过。修复 2026-12 生产日志风暴：近空/空壳
+# 守卫摘壳路径 renamed=False 必然进补点，对已关闭弹窗 get_window_state exit 1
+# （window_id_not_found）白轮询满 30s 预算 51-53 条警告/次（12-18 逐篇实测；
+# 12-10 起 6→53→104→188
+# 条/轮，守卫钉子户文章 4097/4315/4338 逐轮放大）
+_ADD_BUTTON_CLICKED = False
+
 
 def _cua_call(tool, params, timeout=15):
     """cua-driver 调用 → dict | None。
@@ -846,44 +862,58 @@ def _ax_press_add_button(popup_win):
     （8/27-8/28 三天复现，与文章内容无关、纯位置问题）。现改为在
     WAIT_AX_BUTTONS 预算内轮询；后续弹窗进程级 AX 已开启，首探即中零开销。
     超时仍未出现按钮才交回车兜底。
-
-    返回 True=已点击；False=点击未完成（预算内未见按钮 / 点击未确认 /
-    pid 或 window_id 缺失），失败原因已打印到日志。
+    硬失败止损（12-18 根因修复）：_cua_call 返 None（exit 非 0/超时/坏 JSON）
+    连续达 AX_POLL_HARD_FAIL_ABORT 提前退出——窗口不存在类失败不可自愈，
+    与「AX 预热中返回空树」（可自愈，继续等）严格区分。
     """
     pid, window_id = popup_win.get("pid"), popup_win.get("window_id")
     if pid is None or window_id is None:
         return False
     deadline = time.time() + WAIT_AX_BUTTONS
     started = time.time()
+    hard_fails = 0  # get_window_state 连续硬失败计数（成功读取即清零）
     while True:
         st = _cua_call("get_window_state",
                        {"pid": pid, "window_id": window_id,
                         "include_screenshot": False})
-        for el in (st or {}).get("elements", []):
-            label = str(el.get("label", "")).lower()
-            if (any(t in label for t in ADD_BUTTON_LABELS)
-                    and "Button" in str(el.get("role", ""))):
-                # 双模点击：token 直接取自本次 state 读取的元素行（0.31+ 优先，
-                # token 自带窗口定位）；失败或无 token（0.8）回退 element_index。
-                # 两条路都走 _cua_call——失败返回 None（非抛异常），与下方
-                # 「点击未确认」口径衔接
-                clicked = None
-                tok = el.get("element_token")
-                if tok:
-                    clicked = _cua_call("click", {"pid": pid, "element_token": tok})
-                if clicked is None and el.get("element_index") is not None:
-                    clicked = _cua_call("click", {
-                        "pid": pid, "window_id": window_id,
-                        "element_index": el["element_index"],
-                    })
-                if clicked is None:
-                    # 与「未就绪」区分：按钮在、命令没送达，免得与后续日志自相矛盾
-                    print("    ⚠️ AX 按钮已就绪但点击未确认")
-                    return False
-                warmup = time.time() - started
-                if warmup > 1.5:  # 首个弹窗预热：记录真实分布，供调 WAIT_AX_BUTTONS 参考
-                    print(f"    ℹ️ AX 按钮等待 {warmup:.1f}s 就绪（首个弹窗预热）")
-                return True
+        if st is None:
+            hard_fails += 1
+            if hard_fails >= AX_POLL_HARD_FAIL_ABORT:
+                print(f"    ⚠️ get_window_state 连续 {hard_fails} 次硬失败"
+                      f"（弹窗已关或渲染器 AX 故障），提前止损")
+                return False
+        else:
+            hard_fails = 0
+            # 非 dict 容错回退（12-18 评审 I-1）：旧码 (st or {}).get(...) 对
+            # falsy 非 dict（[]/""/0/false）按「读不出按钮」继续等；改成 is None
+            # 判断后这类形状会 AttributeError 炸掉轮询。统一容错：非 dict、
+            # elements 键缺失或 null 一律按空树（预热中）处理
+            elements = st.get("elements", []) if isinstance(st, dict) else []
+            for el in elements or []:
+                label = str(el.get("label", "")).lower()
+                if (any(t in label for t in ADD_BUTTON_LABELS)
+                        and "Button" in str(el.get("role", ""))):
+                    # 双模点击：token 直接取自本次 state 读取的元素行（0.31+ 优先，
+                    # token 自带窗口定位）；失败或无 token（0.8）回退 element_index。
+                    # 两条路都走 _cua_call——失败返回 None（非抛异常），与下方
+                    # 「点击未确认」口径衔接
+                    clicked = None
+                    tok = el.get("element_token")
+                    if tok:
+                        clicked = _cua_call("click", {"pid": pid, "element_token": tok})
+                    if clicked is None and el.get("element_index") is not None:
+                        clicked = _cua_call("click", {
+                            "pid": pid, "window_id": window_id,
+                            "element_index": el["element_index"],
+                        })
+                    if clicked is None:
+                        # 与「未就绪」区分：按钮在、命令没送达，免得与后续日志自相矛盾
+                        print("    ⚠️ AX 按钮已就绪但点击未确认")
+                        return False
+                    warmup = time.time() - started
+                    if warmup > 1.5:  # 首个弹窗预热：记录真实分布，供调 WAIT_AX_BUTTONS 参考
+                        print(f"    ℹ️ AX 按钮等待 {warmup:.1f}s 就绪（首个弹窗预热）")
+                    return True
         if time.time() >= deadline:
             print(f"    ⚠️ AX 按钮 {WAIT_AX_BUTTONS:g}s 内未就绪")
             return False
@@ -897,15 +927,17 @@ def trigger_clipper_with_receipt():
     2. 弹窗出现后优先 AX 点击 'Add to Obsidian'（语义动作）——按钮搜索在
        WAIT_AX_BUTTONS 预算内轮询：Chromium 每轮**首个弹窗**的渲染器 AX 需数秒
        开启（实测 ~6s），后续弹窗进程级已开启、首探即中；
-    3. AX 点击未完成（未就绪 / 点击未确认）才回退回车键（最后手段）。回车仍未
-       落盘时由调用方在宣告失败前做晚到按钮补点（_reprobe_add_button）。
+    3. AX 点击未完成（按钮预算内未就绪 / 连续硬失败提前止损 / 点击未确认）才
+       回退回车键（最后手段）；点击成功即置 _ADD_BUTTON_CLICKED（弹窗已消费，
+       晚到补点据此前置跳过）。回车仍未落盘时由调用方在宣告失败前做晚到按钮
+       补点（_reprobe_add_button）。
 
     Returns:
       True  = 保存动作已触发，调用方继续轮询落盘；
       False = 弹窗未出现（快捷键未注册/扩展未响应/击键被 TCC 或输入法拦截），
               写 _LAST_FAILURE_SIGNATURE='popup_missing'，调用方快速失败。
     """
-    global _LAST_FAILURE_SIGNATURE, _LAST_CLIPPER_POPUP
+    global _LAST_FAILURE_SIGNATURE, _LAST_CLIPPER_POPUP, _ADD_BUTTON_CLICKED
 
     _LAST_CLIPPER_POPUP = None  # 触发前重置：上一次的弹窗句柄不得跨篇复用
     baseline = {w["window_id"] for w in _chrome_windows()}
@@ -928,6 +960,7 @@ def trigger_clipper_with_receipt():
     _LAST_CLIPPER_POPUP = popup  # 在案：落盘失败时供 _reprobe_add_button 补点
     if _ax_press_add_button(popup):
         print("    ✅ 已 AX 点击 'Add to Obsidian'")
+        _ADD_BUTTON_CLICKED = True  # 弹窗已消费：补点路径据此前置跳过（防死窗轮询风暴）
     else:
         print("    ↩️ 回退回车键确认")  # 失败原因已由 _ax_press_add_button 打印
         time.sleep(1.5)
@@ -942,7 +975,15 @@ def _reprobe_add_button() -> bool:
     迟到没人点，回车兜底救不回（「认知投降」篇 9/29-10/1 连续两轮同方式失败：
     弹窗在、按钮 12s 内未就绪、回车后 25s 无文件）。补点成功由调用方再给一轮
     完整落盘轮询；无在案弹窗（quick 模式 / 非 Chrome / 触发失败）返回 False。
+
+    前置跳过（12-18 根因修复）：_ADD_BUTTON_CLICKED 置位说明按钮已点击成功、
+    弹窗已消费关闭——「按钮迟到」不可能成立，补点只会对已关闭 window_id 硬失败
+    （exit 1，window_id_not_found）白轮询满 30s 预算（近空/空壳守卫摘壳路径
+    renamed=False 必然走到这里，生产风暴 6→53→104→188 条/轮即此）。
     """
+    if _ADD_BUTTON_CLICKED:
+        print("    ℹ️ Add 按钮本轮已点击（弹窗已消费），无迟到可能，跳过补点")
+        return False
     popup = _LAST_CLIPPER_POPUP
     if not popup:
         return False
@@ -1958,6 +1999,8 @@ def _fire_clipper(browser_app, mode, shortcut_mods) -> bool:
 
     从 save_one_article 抽出：空壳摘除后的就地重试（评审 I-3）需要再触发一次，
     触发逻辑必须与首触发完全同构。"""
+    global _ADD_BUTTON_CLICKED
+    _ADD_BUTTON_CLICKED = False  # 每次触发前重置：上一弹窗的点击状态不得跨篇复用
     if mode == "quick":
         print(f"    触发 quick_clip ({'+'.join(shortcut_mods)}+{QUICK_CLIP_KEY})...")
         # 诊断（systematic-debugging 假设 A5）：打印当前前台应用，验证 launchd 跑时

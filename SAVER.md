@@ -253,6 +253,18 @@ brew install cliclick
 
 非 Chrome 浏览器直接放行。
 
+### 4. cua-driver daemon 的拉起与收尾（2026-12-26）
+
+**原则：cua-driver 不常驻内存，需要时拉起即可。** clipper 弹窗回执依赖 daemon，
+单独跑 saver 而调度入口没先 `ensure_daemon` 时，预检会自动拉起（带权限门旁路）。
+亲手拉起的实例记入 `_DAEMON_WE_STARTED`，入口 `__main__` 块 `finally` 里
+`_cleanup_daemon_we_started` 只清理它——复用调度侧/用户手动起的 daemon 未记录，
+不碰；SIGTERM 后存活复查，仍在只告警不强杀。修复背景：此前单独跑 saver 拉起后
+无收尾，孤儿 daemon 曾残留 41 小时。同日已禁用 cua-driver 官方安装器的 launchd
+自启动项（`com.trycua.cua-driver`，RunAtLoad+KeepAlive 曾让调度收尾的 pkill
+形同虚设；plist 改名为 `~/Library/LaunchAgents/com.trycua.cua-driver.plist.disabled-by-ima2obsidian`
+可随时恢复）。
+
 ### 故障排查
 
 | 现象 | 根因 | 修复 |

@@ -1061,13 +1061,45 @@ def _expected_chrome_binding(mods, key):
     return "+".join(parts)
 
 
+# 亲手拉起的 cua-driver daemon（Popen 引用）。退出收尾只清理这个 pid：
+# 复用调度侧/用户手动起的 daemon 时未记录，不碰（避免误杀别处的 daemon）。
+# 2026-12-26 实证：单独跑 saver 拉起后无收尾，孤儿 daemon 残留 41 小时
+# （12-24 16:38 起的 pid 1618，收尾只在调度入口有、saver 没有）。
+_DAEMON_WE_STARTED = None
+
+
+def _cleanup_daemon_we_started():
+    """退出收尾：清理 saver 亲手拉起的 cua-driver daemon。
+
+    - 未亲手拉起（复用已有 daemon）→ no-op，不碰别人的进程；
+    - SIGTERM 后存活复查，仍在只告警不强杀（与调度侧收尾同风格）；
+    - best-effort：异常不影响退出码。
+    """
+    proc = _DAEMON_WE_STARTED
+    if proc is None:
+        return
+    try:
+        proc.terminate()
+    except (ProcessLookupError, OSError):
+        return  # daemon 已自行退出，无事可做
+    time.sleep(2)
+    if proc.poll() is None:
+        print("⚠️  收尾：cua-driver daemon（saver 亲手拉起）退出后仍在运行，需手动处理",
+              flush=True)
+    else:
+        print("🧹 收尾：已退出 saver 拉起的 cua-driver daemon", flush=True)
+
+
 def _ensure_daemon_for_receipt():
     """确保 cua-driver daemon 运行（clipper 弹窗回执的 list_windows 依赖它）。
 
     增量更新流程调 saver 前已 ensure_daemon；单独跑 saver 时 daemon 可能没起，
     不处理的话每篇要白等 ~WAIT_POPUP_APPEAR 秒弹窗超时才发现。best-effort
     拉起并轮询确认；拉不起来返回 False（预检 fail-closed 处理）。
+    亲手拉起的实例记入 _DAEMON_WE_STARTED，退出时由 _cleanup_daemon_we_started
+    清理（cua-driver 不常驻内存、需要时拉起即可，2026-12-26 用户确认）。
     """
+    global _DAEMON_WE_STARTED
     if is_daemon_running():
         return True
     print("⚠️ cua-driver daemon 未运行，尝试拉起...", flush=True)
@@ -1077,12 +1109,13 @@ def _ensure_daemon_for_receipt():
         # （硬依赖）仍按调用级校验，屏幕录制纯树模式不需要（评审 Important #3）
         env = dict(os.environ)
         env.setdefault("CUA_DRIVER_RS_PERMISSIONS_GATE", "0")
-        subprocess.Popen(
+        proc = subprocess.Popen(
             [CUA_DRIVER, "serve"],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             start_new_session=True,
             env=env,
         )
+        _DAEMON_WE_STARTED = proc
     except Exception as e:
         print(f"❌ 拉起 daemon 失败: {e}", flush=True)
         return False
@@ -2826,4 +2859,8 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    finally:
+        # sys.exit 的退出码经 finally 透传不变；中途异常/中断也照常收尾
+        _cleanup_daemon_we_started()

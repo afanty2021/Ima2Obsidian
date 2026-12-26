@@ -2460,9 +2460,16 @@ def verify_saved_content(days: int = VERIFY_CONTENT_WINDOW_DAYS) -> int:
         # 仅保留字母/数字/CJK：两侧同构净化，文件名净化字符（- 替换）不破坏匹配
         return re.sub(r"[\W_]+", "", unicodedata.normalize("NFC", s or ""), flags=re.UNICODE)
 
-    # 一次性建 vault 文件索引（rglob 覆盖 KB 子文件夹与 Clippings）
+    # 一次性建 vault 文件索引（rglob 覆盖 KB 子文件夹与 Clippings）。
+    # 每个文件存两个 token：stem 原样 + 剥「YYMMDD」日期前缀——saver 落盘
+    # 文件名 = f"{published_date} {sanitize_filename(title)}"，超长标题再被
+    # 240 字节截断：此时标题 token 比文件名 token 长（正向 in 必败），而
+    # 文件名 token 带日期前缀、DB 标题里没有（反向 in 也必败）——2026-12-26
+    # 实证 id=4281/4448 被误报「文件缺失」，文件实际都在 vault（标题是整条
+    # URL/超长正文摘录，标题抓取失败的产物）。剥前缀 token（≈截断后的标题
+    # 本身）恢复反向命中；未截断文件两 token 相同，无行为变化。
     skip_parts = {".obsidian", ".trash"}
-    index = []  # (stem_token, path, size)
+    index = []  # (stem_token, stem_token_no_date, path, size)
     for p in VAULT_DIR.rglob("*.md"):
         if any(part in skip_parts for part in p.parts):
             continue
@@ -2470,7 +2477,9 @@ def verify_saved_content(days: int = VERIFY_CONTENT_WINDOW_DAYS) -> int:
             size = p.stat().st_size
         except OSError:
             continue
-        index.append((_tok(p.stem), p, size))
+        stem = p.stem
+        no_date = re.sub(r"^\d{6}[\s\-_]*", "", stem) or stem
+        index.append((_tok(stem), _tok(no_date), p, size))
 
     anomalies = []  # (id, kb, title, 说明)
     image_exempt = []  # (id, kb, title, 字数, 图数) 近空但 ≥2 图被豁免的（信息级清单）
@@ -2480,7 +2489,9 @@ def verify_saved_content(days: int = VERIFY_CONTENT_WINDOW_DAYS) -> int:
         if not t:
             no_title_ids.append(id_)
             continue
-        cands = [(p, size) for tok_, p, size in index if tok_ and (t in tok_ or tok_ in t)]
+        cands = [(p, size) for s_tok, nd_tok, p, size in index
+                 if (s_tok and (t in s_tok or s_tok in t))
+                 or (nd_tok and (t in nd_tok or nd_tok in t))]
         if not cands:
             anomalies.append((id_, kb, title, "文件缺失"))
         else:

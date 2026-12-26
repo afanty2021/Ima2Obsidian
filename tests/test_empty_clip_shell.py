@@ -528,6 +528,44 @@ class TestVerifySavedContent:
         out = capsys.readouterr().out
         assert "标题归一后为空" in out and "id=9" in out
 
+    def test_truncated_long_title_still_matched(self, tmp_path, monkeypatch, capsys):
+        """2026-12-26 实证（id=4281/4448）误报「文件缺失」的两种形态：
+
+        落盘文件名 = f"{published_date} {sanitize_filename(title)}"，超长标题
+        被 240 字节截断 → 标题 token 比文件名 token 长（正向 in 败），而文件名
+        token 带日期前缀、DB 标题里没有（反向 in 也败）。文件实际都在 vault，
+        报缺失会导致恢复 SQL 重置后重复保存。修复后两种形态都须命中。"""
+        self._setup(tmp_path, monkeypatch)
+        now = datetime.now().isoformat(timespec="seconds")
+        # 形态一（id=4448）：超长正文摘录标题（纯中文 >240 字节，截断落盘）
+        long_cn = "人类的整个科技文明正在十倍加速" * 12  # 270 字 ≈ 810 字节
+        # 形态二（id=4281）：标题抓取失败，整条 URL 成为标题（ASCII 超长截断）
+        long_url = ("https://mp.weixin.qq.com/s?chksm=c0e701ccf79088dadc"
+                    "7a937bccc6e3ef3212a3d64a3c543d1f5b019118ef75f075d618"
+                    "2d62e8&exptype=unsubscribed_card_recommend_article_"
+                    "u2i_mainprocess&req_id=1797035715_2&req_id=179703870"
+                    "9001303&scene=169&mid=2247500657&sn=914324c837810f5e")
+        con = sqlite3.connect(saver.DB_FILE)
+        con.execute("DELETE FROM articles WHERE id IN (2, 3)")  # 隔离既有异常样本
+        con.executemany("INSERT INTO articles VALUES (?,?,?,?,?)",
+                        [(5, long_cn, "Invest", 1, now),
+                         (6, long_url, "AI", 1, now)])
+        con.commit()
+        con.close()
+        kb_dir = tmp_path / "Vault" / "Invest"
+        ai_dir = tmp_path / "Vault" / "AI"
+        kb_dir.mkdir(parents=True, exist_ok=True)
+        ai_dir.mkdir(parents=True, exist_ok=True)
+        # 文件名与落盘同源：sanitize_filename 真实函数 + 日期前缀（自然被截断）
+        (kb_dir / f"261222 {saver.sanitize_filename(long_cn)}.md").write_text(
+            _normal_txt(), encoding="utf-8")
+        (ai_dir / f"261209 {saver.sanitize_filename(long_url)}.md").write_text(
+            _normal_txt(), encoding="utf-8")
+        assert saver.verify_saved_content(days=30) == 0
+        out = capsys.readouterr().out
+        assert "id=5" not in out and "id=6" not in out
+        assert "文件缺失" not in out
+
     def test_exit_code_mapping(self):
         assert saver._verify_content_exit_code(0) == 0
         assert saver._verify_content_exit_code(3) == 1

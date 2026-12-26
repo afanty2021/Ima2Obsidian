@@ -36,8 +36,10 @@ graph LR
 
 ### 提取文章
 ```bash
-# 启动 cua-driver daemon
-cua-driver serve &
+# 手动启动 cua-driver daemon（仅 AX 提取器单独跑时需要；调度入口会自动拉起并收尾）
+# 须带门旁路：0.31 起 serve 缺授权会弹系统设置等点击，无人值守必挂
+CUA_DRIVER_RS_PERMISSIONS_GATE=0 cua-driver serve &
+# 用完停止：cua-driver stop
 
 # 调度入口（定时任务跑的就是它）：IDB 优先，必要时自动回落 AX
 python3 ima_incremental_update.py            # 全部知识库：提取 + 保存
@@ -117,7 +119,7 @@ Ima2Obsidian/
 ## 快速开始
 
 1. **初始化数据库**: 首次运行提取器自动创建
-2. **启动 cua-driver**: `cua-driver serve &`
+2. **启动 cua-driver**: `CUA_DRIVER_RS_PERMISSIONS_GATE=0 cua-driver serve &`（用完 `cua-driver stop`；调度入口会自动拉起并收尾，无需手动）
 3. **打开 IMA**: 定位到目标知识库列表页
 4. **运行提取器**: `python3 ima_ax_extractor.py --src AI`
 5. **运行保存器**: `python3 ima_obsidian_saver.py --dry-run` 先预览
@@ -152,7 +154,7 @@ Ima2Obsidian/
 - **锁屏**: 锁屏/熄屏时被拉起的 GUI 应用是无头实例（真实窗口 0、无法成为前台），任何 UI 自动化必败；调度入口有锁屏预检，**手动跑保存器没有**——先确认屏幕已解锁
 - **浏览器**: Chrome/Edge/Safari 需安装 Obsidian Web Clipper
 - **Obsidian**: 保存期间需运行并打开目标 Vault（更新脚本会自动拉起）
-- **运行收尾**: 更新结束后脚本自动退出 IMA/Obsidian/Chrome 及 cua-driver 守护进程（无人值守运行时；交互式终端手动跑或加 `--no-cleanup` 则不收尾；cua-driver 下次运行会自动拉起）
+- **运行收尾**: 更新结束后脚本自动退出 IMA/Obsidian/Chrome 及 cua-driver 守护进程（无人值守运行时；交互式终端手动跑或加 `--no-cleanup` 则不强退 GUI 应用——但**本轮亲手拉起的** cua-driver daemon 照常收掉（2026-12-26 不常驻原则），复用的 daemon 保留；cua-driver 下次运行会自动拉起）
 - **快捷键**: 保存期间勿操作键盘鼠标
 
 ---

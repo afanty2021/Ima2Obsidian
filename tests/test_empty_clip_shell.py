@@ -14,6 +14,7 @@ vault 无正文」静默丢内容（2026-05 起生产至少 10 篇，2026-12-08 
 """
 import inspect
 import pathlib
+import re
 import sqlite3
 from datetime import datetime, timedelta
 
@@ -565,6 +566,59 @@ class TestVerifySavedContent:
         out = capsys.readouterr().out
         assert "id=5" not in out and "id=6" not in out
         assert "文件缺失" not in out
+
+    def test_series_title_not_cross_matched(self, tmp_path, monkeypatch, capsys):
+        """反向用例（12-26 max 评审 I-1）：0ac2820 第一版对**所有**带日期文件
+        放开反向子串匹配，系列标题串篇——id 3934（「走出数学学习中的…习得性
+        无助…」）被换查 id 3897 的文件 `261105 数学学习中的"习得性无助".md`
+        （中间包含）。收紧为「截断 + 前缀」双条件后，本用例三种失效都必须杜绝：
+        ① 系列标题不串篇（正向命中自己的文件）；② 别的文章真缺失不被短 token
+        带日期文件（如 `261229 AI.md`）掩盖；③ 健康文件不被更大的近空手写笔记
+        顶替成误报「正文近空」。"""
+        self._setup(tmp_path, monkeypatch)
+        now = datetime.now().isoformat(timespec="seconds")
+        con = sqlite3.connect(saver.DB_FILE)
+        con.execute("DELETE FROM articles WHERE id IN (2, 3)")  # 隔离既有异常样本
+        con.executemany("INSERT INTO articles VALUES (?,?,?,?,?)", [
+            # ① 系列长标题（正向应命中自己的完整文件）；vault 里有另一篇的
+            #    短标题文件（剥前缀 token 是本标题 token 的**中间**子串）
+            (7, "走出数学学习中的习得性无助，也取决于是否建立了稳定的关联感呀",
+             "Invest", 1, now),
+            # ② 文件确实缺失的普通标题；vault 里另有短 token 文件 `260101 AI.md`
+            (8, "深度学习框架对比与实践", "AI", 1, now),
+            # ③ 健康文件，另有更大的近空手写笔记 `260103 AI.md`
+            (9, "AI 入门到精通", "AI", 1, now),
+        ])
+        con.commit()
+        con.close()
+        kb_ai = tmp_path / "Vault" / "AI"
+        kb_inv = tmp_path / "Vault" / "Invest"
+        kb_ai.mkdir(parents=True, exist_ok=True)
+        kb_inv.mkdir(parents=True, exist_ok=True)
+        # ① 自己的完整文件 + 别篇的短标题文件（串篇诱饵，比自己的大）
+        (kb_inv / f"261110 {saver.sanitize_filename('走出数学学习中的习得性无助，也取决于是否建立了稳定的关联感呀')}.md"
+         ).write_text(_normal_txt(), encoding="utf-8")
+        decoy_big = '---\ntitle: "decoy"\nsource: "https://mp.weixin.qq.com/s/x"\n---\n' + "诱饵正文。" * 60
+        (kb_inv / "261105 数学学习中的习得性无助.md").write_text(decoy_big, encoding="utf-8")
+        # ② 短 token 诱饵（剥前缀 = "AI"，掩盖缺失）；③ 自己的健康文件
+        (kb_ai / "260101 AI.md").write_text(decoy_big, encoding="utf-8")
+        (kb_ai / "260102 AI 入门到精通.md").write_text(_normal_txt(), encoding="utf-8")
+        # ③ 近空手写笔记诱饵（比自己的大；剥前缀 token 是标题 token 的前缀——
+        #   恰好绕过中间包含防线，但 ③ 标题未被截断 → 前缀通道不启用）
+        near_empty = '---\ntitle: "n"\n---\n' + "<div class=\"x\"></div>\n" * 300 + "零散的词 " * 5
+        (kb_ai / "260103 AI.md").write_text(near_empty, encoding="utf-8")
+
+        n = saver.verify_saved_content(days=30)
+        out = capsys.readouterr().out
+        # ① ② ③ 各自的期望：①不串篇不误报；②必须报缺失；③不误报近空
+        assert n == 1, f"应恰好报 ② 一篇缺失，实际 {n}：\n{out}"
+        assert "id=8" in out and "文件缺失" in out          # ② 真缺失必须暴露
+        assert "id=7" not in out                            # ① 不串篇（串篇也不报，但不该换查诱饵）
+        assert "id=9" not in out                            # ③ 不被近空笔记顶替成误报
+        assert "正文近空" not in out                        # ③ 的近空诱饵不得触发
+        # 重置 SQL 只该给 ②（真缺失）；①③ 不在其中
+        reset_ids = re.findall(r"WHERE id IN \(([\d, ]+)\);", out)
+        assert reset_ids and set(re.findall(r"\d+", reset_ids[0])) == {"8"}
 
     def test_exit_code_mapping(self):
         assert saver._verify_content_exit_code(0) == 0

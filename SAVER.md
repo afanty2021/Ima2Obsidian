@@ -160,7 +160,7 @@
 
 ### 3.4 对账兜底（--verify-content，报告式）
 
-守卫管不到「落盘后被删/移走」的场景（如 2026-12-08 id=4114）：`--verify-content` 报告式检查窗口期（默认 30 天，`VERIFY_CONTENT_WINDOW_DAYS`）内已存文章的 vault 文件——缺失、小于 `VERIFY_SHELL_MAX_BYTES`（200B）或正文近空（含图数豁免）即报告并给出重置 SQL；读文件失败（OSError）按「文件无法读取」单列，不冒充「近空 0 字/0 图」（12-09 评审 MIN-1）。**图片豁免信息级清单**（12-09 评审 IMP-1）：「近空但 ≥2 图」的已存文件单列 `ℹ️` 清单——渲染失败剪藏（Gromov 71 字/7 图）与合法图片帖（简街 36 字/3 图）同形状无法自动区分，不计异常、不影响退出码，给「日后自行取舍」一个抓手。只读连接（`mode=ro`）：不改 DB，DB 缺失也不创建空库文件（复查 Minor-2）。**退出码：0=干净，1=有异常，2=DB 不可读**（对账未能执行不得冒充「干净」，评审 M-6）。标题匹配用去符号 token 归一（文件名中 `|"/:` 已净化为 `-`，朴素子串匹配会误报）；同名多份取**最大**文件判（信息保留最全的那份）。
+守卫管不到「落盘后被删/移走」的场景（如 2026-12-08 id=4114）：`--verify-content` 报告式检查窗口期（默认 30 天，`VERIFY_CONTENT_WINDOW_DAYS`）内已存文章的 vault 文件——缺失、小于 `VERIFY_SHELL_MAX_BYTES`（200B）或正文近空（含图数豁免）即报告并给出重置 SQL；读文件失败（OSError）按「文件无法读取」单列，不冒充「近空 0 字/0 图」（12-09 评审 MIN-1）。**图片豁免信息级清单**（12-09 评审 IMP-1）：「近空但 ≥2 图」的已存文件单列 `ℹ️` 清单——渲染失败剪藏（Gromov 71 字/7 图）与合法图片帖（简街 36 字/3 图）同形状无法自动区分，不计异常、不影响退出码，给「日后自行取舍」一个抓手。只读连接（`mode=ro`）：不改 DB，DB 缺失也不创建空库文件（复查 Minor-2）。**退出码：0=干净，1=有异常，2=DB 不可读**（对账未能执行不得冒充「干净」，评审 M-6）。标题匹配用去符号 token 归一（文件名中 `|"/:` 已净化为 `-`，朴素子串匹配会误报）；同名多份取**最大**文件判（信息保留最全的那份）。**截断标题（2026-12-26）**：落盘名 = `YYMMDD + sanitize_filename(标题)`，超长标题被 240 字节截断后双向子串全败（正向长度倒挂、反向隔日期前缀），曾把 id=4281/4448 误报「文件缺失」——修复为「截断 + 前缀」双条件：仅当该标题落盘会被截断时，追加剥日期前缀 token 的**前缀匹配**（`t.startswith(nd_tok)`）；中间包含一律不认（0ac2820 初版对所有带日期文件放开反向子串，曾致系列标题串篇/短 token 文件掩盖真缺失，12-26 max 评审收回）。
 
 ### 3.5 连续保存失败的终态（saver_failures 表，2026-12-09 评审 I-3）
 
@@ -255,15 +255,24 @@ brew install cliclick
 
 ### 4. cua-driver daemon 的拉起与收尾（2026-12-26）
 
-**原则：cua-driver 不常驻内存，需要时拉起即可。** clipper 弹窗回执依赖 daemon，
-单独跑 saver 而调度入口没先 `ensure_daemon` 时，预检会自动拉起（带权限门旁路）。
-亲手拉起的实例记入 `_DAEMON_WE_STARTED`，入口 `__main__` 块 `finally` 里
-`_cleanup_daemon_we_started` 只清理它——复用调度侧/用户手动起的 daemon 未记录，
-不碰；SIGTERM 后存活复查，仍在只告警不强杀。修复背景：此前单独跑 saver 拉起后
-无收尾，孤儿 daemon 曾残留 41 小时。同日已禁用 cua-driver 官方安装器的 launchd
-自启动项（`com.trycua.cua-driver`，RunAtLoad+KeepAlive 曾让调度收尾的 pkill
-形同虚设；plist 改名为 `~/Library/LaunchAgents/com.trycua.cua-driver.plist.disabled-by-ima2obsidian`
-可随时恢复）。
+**原则：cua-driver 不常驻内存，需要时拉起即可。** clipper 弹窗回执依赖 daemon（仅
+`--mode clipper` 且 Chrome 系浏览器会走到；`--skip-preflight` 时不拉起），单独跑
+saver 而调度入口没先 `ensure_daemon` 时，预检会自动拉起（带权限门旁路，探活后还
+要做 IPC 握手）。亲手拉起的实例记入 `_DAEMON_WE_STARTED`，入口 `__main__` 块
+`finally` 里 `_cleanup_daemon_we_started` 只清理它——复用调度侧/用户手动起的
+daemon 未记录，不碰；轮询未确认（如挂死在权限门）也照样记录所有权。收尾**按名
+复核**（`is_daemon_running`，锚定正则 `DAEMON_PROC_PATTERN` 单源）：句柄 SIGTERM
+→ 按名仍走锚定 pkill 兜底 → 兜底后仍在只告警不强杀；整段 best-effort，不影响
+退出码。修复背景：此前单独跑 saver 拉起后无收尾，孤儿 daemon 曾残留 41 小时。
+12-26 双语境实测（IDE + launchd 临时任务）：Popen 子进程就是 daemon、句柄收尾
+有效、launchd python 身份的辅助功能授权可用。同日已禁用 cua-driver 官方安装器的
+launchd 自启动项（`com.trycua.cua-driver`，RunAtLoad+KeepAlive 曾让调度收尾的
+pkill 形同虚设；plist 改名为
+`~/Library/LaunchAgents/com.trycua.cua-driver.plist.disabled-by-ima2obsidian`；
+恢复需改回原名**且** `launchctl enable`）。调度器侧（2026-12-26 起）：TTY 交互
+运行不强退 GUI 应用，但**本轮亲手拉起的** daemon 照常收掉（`_DAEMON_OWNED_BY_THIS_RUN`
+所有权）；复用的 daemon 保留。手动启动须带门旁路：
+`CUA_DRIVER_RS_PERMISSIONS_GATE=0 cua-driver serve &`，用完 `cua-driver stop`。
 
 ### 故障排查
 

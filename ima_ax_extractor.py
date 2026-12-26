@@ -1595,7 +1595,9 @@ async def main():
     # 检查 daemon
     if not is_daemon_running():
         print("❌ cua-driver daemon 未运行")
-        print("   请先启动: cua-driver serve &")
+        # 须带门旁路：0.31 起 serve 默认有 TCC 权限门，缺授权会弹系统设置等点击
+        print("   请先启动: CUA_DRIVER_RS_PERMISSIONS_GATE=0 cua-driver serve &")
+        print("   （用完 cua-driver stop；或改跑 ima_incremental_update.py，它会自动拉起并收尾）")
         sys.exit(1)
     print("✅ cua-driver daemon 运行中")
 

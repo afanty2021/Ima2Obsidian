@@ -58,7 +58,7 @@ from ima_common import (
     DB_FILE, init_database, now_saved_at, ensure_appnap_disabled, find_cliclick,
     run_cua, get_ime_source, ime_blocks_option_shortcuts,
     read_chrome_profile_info, read_web_clipper_status,
-    CUA_DRIVER, is_daemon_running,
+    CUA_DRIVER, is_daemon_running, DAEMON_PROC_PATTERN,
     get_save_wall_cooldown_remaining, set_save_wall_cooldown,
     SAVE_WALL_COOLDOWN_MINUTES,
     SAVE_FAILURE_TERMINAL_AFTER, ensure_saver_failures_table,
@@ -1061,33 +1061,74 @@ def _expected_chrome_binding(mods, key):
     return "+".join(parts)
 
 
-# 亲手拉起的 cua-driver daemon（Popen 引用）。退出收尾只清理这个 pid：
+# 亲手拉起的 cua-driver daemon（Popen 引用）。退出收尾只在这种情况下动手：
 # 复用调度侧/用户手动起的 daemon 时未记录，不碰（避免误杀别处的 daemon）。
 # 2026-12-26 实证：单独跑 saver 拉起后无收尾，孤儿 daemon 残留 41 小时
 # （12-24 16:38 起的 pid 1618，收尾只在调度入口有、saver 没有）。
 _DAEMON_WE_STARTED = None
+
+# 收尾发 SIGTERM 后等 daemon 退出、再做按名复核的宽限（秒）
+DAEMON_STOP_GRACE_SECONDS = 2.0
+
+
+def _say(message: str):
+    """收尾专用打印：stdout 断管（如 `saver … | head`）也不能让异常顶掉退出码。"""
+    try:
+        print(message, flush=True)
+    except Exception:
+        pass
+
+
+def _daemon_ipc_ready() -> bool:
+    """daemon 的 IPC 握手（与调度器 start_daemon 同口径）：进程在 ≠ socket 就绪。
+
+    挂在权限门/启动中途的 daemon 会被 pgrep 判「在运行」却服务不了请求——
+    每篇白等弹窗超时才发现。探活 False 时拉起轮询继续等，不提前报成功。
+    """
+    try:
+        run_cua(["list_windows"], timeout=10)
+        return True
+    except RuntimeError:
+        return False
 
 
 def _cleanup_daemon_we_started():
     """退出收尾：清理 saver 亲手拉起的 cua-driver daemon。
 
     - 未亲手拉起（复用已有 daemon）→ no-op，不碰别人的进程；
-    - SIGTERM 后存活复查，仍在只告警不强杀（与调度侧收尾同风格）；
-    - best-effort：异常不影响退出码。
+    - 句柄 SIGTERM 之后**按名复核**，不以句柄 poll 为准：句柄只说明这个 pid
+      退了，不等于 daemon 没了——cua-driver 的 serve 在某些上下文会换进程
+      （二进制内嵌文档：disclaim re-exec / 经 `open -a CuaDriver` 自动重启），
+      那时句柄只是启动器。按名仍在则用调度器收尾同款的锚定 pkill 兜底；
+      所有权由「拉起前无 daemon」保证（只在 is_daemon_running() 为 False 时
+      才 Popen），按名清掉的必是本进程拉起的那个；
+    - 兜底后仍在只告警不强杀（SIGKILL）；
+    - best-effort：任何异常（含打印失败）都不影响退出码。
     """
     proc = _DAEMON_WE_STARTED
     if proc is None:
         return
     try:
-        proc.terminate()
-    except (ProcessLookupError, OSError):
-        return  # daemon 已自行退出，无事可做
-    time.sleep(2)
-    if proc.poll() is None:
-        print("⚠️  收尾：cua-driver daemon（saver 亲手拉起）退出后仍在运行，需手动处理",
-              flush=True)
-    else:
-        print("🧹 收尾：已退出 saver 拉起的 cua-driver daemon", flush=True)
+        try:
+            proc.terminate()
+        except Exception:
+            pass  # 句柄对应的进程已退出/无法发信号：交给按名复核裁定
+        if not is_daemon_running():
+            _say("🧹 收尾：saver 拉起的 cua-driver daemon 已退出")
+            return
+        time.sleep(DAEMON_STOP_GRACE_SECONDS)
+        if not is_daemon_running():
+            _say("🧹 收尾：已退出 saver 拉起的 cua-driver daemon")
+            return
+        # 句柄路径没清掉（启动器已退而 daemon 换了进程，或 SIGTERM 未生效）
+        subprocess.run(["pkill", "-f", DAEMON_PROC_PATTERN], capture_output=True)
+        time.sleep(1)
+        if is_daemon_running():
+            _say("⚠️  收尾：cua-driver daemon（saver 亲手拉起）退出后仍在运行，需手动处理")
+        else:
+            _say("🧹 收尾：已按名退出 saver 拉起的 cua-driver daemon（句柄路径未清掉）")
+    except Exception as e:
+        _say(f"⚠️  收尾：清理 cua-driver daemon 失败（不影响退出码）: {e}")
 
 
 def _ensure_daemon_for_receipt():
@@ -1095,9 +1136,11 @@ def _ensure_daemon_for_receipt():
 
     增量更新流程调 saver 前已 ensure_daemon；单独跑 saver 时 daemon 可能没起，
     不处理的话每篇要白等 ~WAIT_POPUP_APPEAR 秒弹窗超时才发现。best-effort
-    拉起并轮询确认；拉不起来返回 False（预检 fail-closed 处理）。
-    亲手拉起的实例记入 _DAEMON_WE_STARTED，退出时由 _cleanup_daemon_we_started
-    清理（cua-driver 不常驻内存、需要时拉起即可，2026-12-26 用户确认）。
+    拉起并轮询确认（pgrep 探活 + IPC 握手）；拉不起来返回 False（预检
+    fail-closed 处理）。亲手拉起的实例记入 _DAEMON_WE_STARTED，退出时由
+    _cleanup_daemon_we_started 清理（cua-driver 不常驻内存、需要时拉起即可，
+    2026-12-26 用户确认）。轮询未确认也照样记录所有权：挂死在权限门上的进程
+    恰恰最需要收尾，预检 fail-closed 退出时一并 SIGTERM。
     """
     global _DAEMON_WE_STARTED
     if is_daemon_running():
@@ -1121,7 +1164,7 @@ def _ensure_daemon_for_receipt():
         return False
     for _ in range(8):
         time.sleep(1)
-        if is_daemon_running():
+        if is_daemon_running() and _daemon_ipc_ready():
             print("✅ cua-driver daemon 已拉起", flush=True)
             return True
     return False
@@ -1147,7 +1190,9 @@ def preflight_clipper_env(browser_app, mode, chrome_dir=None):
         if not _ensure_daemon_for_receipt():
             print("❌ 预检失败：cua-driver daemon 未运行且自动拉起失败，"
                   "弹窗回执依赖它", flush=True)
-            print("   手动启动: cua-driver serve &", flush=True)
+            print("   手动启动: CUA_DRIVER_RS_PERMISSIONS_GATE=0 cua-driver serve &", flush=True)
+            print("   （不带门旁路时缺授权会弹系统设置等点击，无人值守必挂；用完 cua-driver stop）",
+                  flush=True)
             ok = False
         else:
             print("✅ 预检：cua-driver daemon 运行中", flush=True)
@@ -1253,13 +1298,23 @@ def ensure_chrome_js_enabled(browser_app: str = "Google Chrome") -> bool:
         print("   请手动开启：Chrome 菜单栏 → 查看 → 开发者 → 允许 Apple 事件中的 JavaScript")
         return False
 
+    # 0.31 起 cua 调用带权限门，且本函数在预检（_ensure_daemon_for_receipt）之前
+    # 执行：launchd 自启禁用后（2026-12-26）单独跑 saver 时 daemon 常不在，
+    # 一次性 CLI 调用的 TCC 身份归调用方、又没有门旁路——不先拉起就会在这里
+    # fail-closed。先按生产口径拉起带旁路的 daemon（已在运行则直接复用；拉不起
+    # 仍继续，改以一次性调用尝试），CLI 调用也显式注入旁路 env 双保险。
+    if not _ensure_daemon_for_receipt():
+        print("   cua-driver daemon 未能拉起，改以一次性 CLI 调用尝试")
+    env = dict(os.environ)
+    env.setdefault("CUA_DRIVER_RS_PERMISSIONS_GATE", "0")
+
     try:
         r = subprocess.run(
             [str(cua_driver), "call", "page",
              json.dumps({"action": "enable_javascript_apple_events",
                          "bundle_id": "com.google.Chrome",
                          "user_has_confirmed_enabling": True})],
-            capture_output=True, text=True, timeout=30,
+            capture_output=True, text=True, timeout=30, env=env,
         )
         if r.returncode != 0:
             print(f"❌ cua-driver 开启失败: {(r.stderr or r.stdout).strip()}")
@@ -2466,8 +2521,13 @@ def verify_saved_content(days: int = VERIFY_CONTENT_WINDOW_DAYS) -> int:
     # 240 字节截断：此时标题 token 比文件名 token 长（正向 in 必败），而
     # 文件名 token 带日期前缀、DB 标题里没有（反向 in 也必败）——2026-12-26
     # 实证 id=4281/4448 被误报「文件缺失」，文件实际都在 vault（标题是整条
-    # URL/超长正文摘录，标题抓取失败的产物）。剥前缀 token（≈截断后的标题
-    # 本身）恢复反向命中；未截断文件两 token 相同，无行为变化。
+    # URL/超长正文摘录，标题抓取失败的产物）。
+    # 0ac2820 的第一版曾把反向子串对所有带日期文件放开，引入串篇/漏报/误报
+    # （12-26 max 评审实证：id 3934 被换查别的文章文件；短 token 文件掩盖真
+    # 缺失/空壳；更大的近空手写笔记顶替健康文件）。收紧为「截断 + 前缀」
+    # 双条件（真实数据验证：误报 7→0、串篇 3→0）：
+    # 仅当该文章标题落盘会被截断时，才启用剥前缀 token 的前缀匹配
+    # t.startswith(nd_tok)——截断恒为前缀截断，中间包含（串篇根源）被排除。
     skip_parts = {".obsidian", ".trash"}
     index = []  # (stem_token, stem_token_no_date, path, size)
     for p in VAULT_DIR.rglob("*.md"):
@@ -2489,9 +2549,13 @@ def verify_saved_content(days: int = VERIFY_CONTENT_WINDOW_DAYS) -> int:
         if not t:
             no_title_ids.append(id_)
             continue
+        # 该标题落盘会被 240 字节截断 ⇔ 重建的落盘名 token 与标题 token 不同
+        # （sanitize_filename 是落盘的同一函数，单一事实来源）。截断标题的
+        # 文件名 token 恒为标题 token 的前缀，故用前缀匹配补正向通道的缺口。
+        truncated = _tok(sanitize_filename(title)) != t
         cands = [(p, size) for s_tok, nd_tok, p, size in index
                  if (s_tok and (t in s_tok or s_tok in t))
-                 or (nd_tok and (t in nd_tok or nd_tok in t))]
+                 or (nd_tok and truncated and t.startswith(nd_tok))]
         if not cands:
             anomalies.append((id_, kb, title, "文件缺失"))
         else:

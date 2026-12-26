@@ -23,6 +23,7 @@ import pytest
 import ima_incremental_update as inc
 # 收集期绑定真实函数（conftest autouse 之后会把模块属性换成 no-op mock）
 from ima_incremental_update import cleanup_gui_apps as real_cleanup
+from ima_incremental_update import ensure_daemon as real_ensure_daemon
 
 DAEMON_ANCHORED = r"^(.*/)?cua-driver serve"
 
@@ -206,3 +207,51 @@ class TestMainCleanupWiring:
         inc.main()
 
         _quiet_app_cleanup.assert_called_once_with(interactive=True)
+
+    def test_interactive_tty_still_shuts_down_daemon_we_started(
+            self, quiet_run, monkeypatch, tmp_path):
+        # 2026-12-26 不常驻原则：TTY 收尾不强退 GUI 应用，但**本轮亲手拉起的**
+        # daemon 仍要收掉（否则手动跑一次留一个孤儿）；
+        # 复用的（运行前就在的）daemon 不动。
+        # 走真实 ensure_daemon（所有权标记在它内部）与真实 cleanup_gui_apps
+        # （conftest autouse 已 mock 它——此处恢复，GUI quit 段本用例 TTY 分支
+        # 不会走到；daemon 段抽成 _shutdown_daemon 已单独 mock）。
+        # quiet_run fixture 把 ensure_daemon mock 成恒 True——所有权标记在真实
+        # 函数内部，须恢复真实实现（收集期绑定惯例），只 mock 其内部依赖
+        monkeypatch.setattr(inc, "ensure_daemon", real_ensure_daemon)
+        monkeypatch.setattr(inc, "is_daemon_running", lambda: False)
+        monkeypatch.setattr(inc, "start_daemon", lambda: True)
+        killed = []
+        monkeypatch.setattr(inc, "_shutdown_daemon", lambda: killed.append(1))
+        monkeypatch.setattr(inc, "cleanup_gui_apps", real_cleanup)  # 恢复真实函数（autouse 已 mock）
+        fake_stdout = MagicMock()
+        fake_stdout.isatty.return_value = True
+        monkeypatch.setattr(sys, "stdout", fake_stdout)
+        monkeypatch.setattr(sys, "argv", ["ima_incremental_update.py", "--kb", "AI"])
+
+        inc.main()
+        assert killed == [1]  # 本轮拉起 → 收尾要收
+
+    def test_interactive_tty_keeps_reused_daemon(self, quiet_run, monkeypatch):
+        # 运行前 daemon 已在（ensure_daemon 短路复用）→ TTY 收尾不碰它
+        monkeypatch.setattr(inc, "is_daemon_running", lambda: True)
+        killed = []
+        monkeypatch.setattr(inc, "_shutdown_daemon", lambda: killed.append(1))
+        fake_stdout = MagicMock()
+        fake_stdout.isatty.return_value = True
+        monkeypatch.setattr(sys, "stdout", fake_stdout)
+        monkeypatch.setattr(sys, "argv", ["ima_incremental_update.py", "--kb", "AI"])
+
+        inc.main()
+        assert killed == []
+
+    def test_dry_run_logs_no_daemon_claim(self, quiet_run, monkeypatch, tmp_path):
+        # 2026-12-26 评审 Minor：dry-run 不拉 daemon，日志不得谎称「运行中」。
+        # log() 在非 TTY 下只写 LOG_FILE（conftest 已指到 tmp），读文件断言
+        import pathlib
+        monkeypatch.setattr(sys, "argv",
+                            ["ima_incremental_update.py", "--dry-run", "--kb", "AI"])
+        inc.main()
+        out = pathlib.Path(inc.LOG_FILE).read_text(encoding="utf-8")
+        assert "cua-driver daemon 运行中" not in out
+        assert "预览模式不拉起 cua-driver daemon" in out

@@ -20,6 +20,11 @@ from urllib.parse import urlparse
 # ==================== 配置 ====================
 
 CUA_DRIVER = "/Users/berton/.local/bin/cua-driver"
+# cua-driver serve 守护进程的匹配正则：-f 匹配整个命令行，必须锚定进程名开头——
+# 2026-12-26 launchd 探针实证：未锚定的 "cua-driver serve" 会被任何命令行含该
+# 字样的并发进程（如外层 shell 命令行）假命中，让 ensure_daemon 假通过、根本
+# 没拉起。探活（is_daemon_running）与收尾（pkill）共用此单源。
+DAEMON_PROC_PATTERN = r"^(.*/)?cua-driver serve"
 IMA_APP_NAME = "ima.copilot"
 # list_windows 的 app_name 是进程本地化名（kCGWindowOwnerName）：新版 ima
 # （150.0.7871.5321 起）在 zh_CN/zh-Hans 的 InfoPlist.strings 里把
@@ -477,10 +482,10 @@ def screen_lock_status() -> Tuple[bool, bool, str]:
 
 
 def is_daemon_running() -> bool:
-    """检查 cua-driver daemon 是否在运行"""
+    """检查 cua-driver daemon 是否在运行（锚定正则，见 DAEMON_PROC_PATTERN）"""
     try:
         result = subprocess.run(
-            ["pgrep", "-f", "cua-driver serve"],
+            ["pgrep", "-f", DAEMON_PROC_PATTERN],
             capture_output=True, text=True, timeout=5
         )
         return result.returncode == 0

@@ -56,7 +56,7 @@ from pathlib import Path
 
 import ima_common
 from ima_common import (
-    cua_call, run_cua, is_daemon_running,
+    cua_call, run_cua, is_daemon_running, DAEMON_PROC_PATTERN,
     get_ima_main_window, remember_window_elements, load_dead_titles,
 )
 import ima_ax_extractor as axe
@@ -798,9 +798,10 @@ def ensure_ima_usable(kb):
 
 def shutdown_daemon():
     """daemon 收尾：复用 ima_incremental_update.cleanup_gui_apps 的 daemon 段语义
-    （ima_incremental_update.py:1143-1159：pgrep 正则锚定探活 + pkill）。
+    （ima_incremental_update._shutdown_daemon：pgrep 正则锚定探活 + pkill，
+    正则单源 ima_common.DAEMON_PROC_PATTERN）。
     只退 daemon，不动 GUI 应用——实验契约要求退出时 ima 保持可用态。"""
-    pattern = r"^(.*/)?cua-driver serve"
+    pattern = DAEMON_PROC_PATTERN
     try:
         probe = subprocess.run(["pgrep", "-f", pattern], capture_output=True)
         if probe.returncode != 0:

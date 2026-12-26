@@ -33,7 +33,7 @@ from typing import Optional
 # 导入公共模块
 import ima_common
 from ima_common import (
-    CUA_DRIVER, IMA_APP_NAME, is_daemon_running,
+    CUA_DRIVER, IMA_APP_NAME, is_daemon_running, DAEMON_PROC_PATTERN,
     cua_call, cua_click, cua_element_action, cua_bring_to_front,
     element_token_for, remember_window_elements,
     ensure_ima_appnap_disabled,
@@ -160,11 +160,21 @@ def start_daemon() -> bool:
         return False
 
 
+# 本轮运行是否由本进程亲手拉起 cua-driver daemon。cua-driver 不常驻内存
+# （2026-12-26 用户确认，launchd 自启已禁用），交互式（TTY）收尾虽然不强退
+# GUI 应用，但 daemon 不是用户在用的应用——本轮亲手拉起的仍要收掉，
+# 否则手动 `python3 ima_incremental_update.py --kb X` 跑完就留一个没人收的
+# daemon。复用用户自己起的 daemon 时为 False，不动它。
+_DAEMON_OWNED_BY_THIS_RUN = False
+
+
 def ensure_daemon() -> bool:
     """确保 cua-driver daemon 正在运行"""
+    global _DAEMON_OWNED_BY_THIS_RUN
     if is_daemon_running():
         return True
-    return start_daemon()
+    _DAEMON_OWNED_BY_THIS_RUN = start_daemon()
+    return _DAEMON_OWNED_BY_THIS_RUN
 
 
 def is_ima_running() -> bool:
@@ -1326,17 +1336,44 @@ GUI_APPS_TO_QUIT = ("ima.copilot", "Obsidian", "Google Chrome")
 CLEANUP_RECHECK_DELAY = 2.0
 
 
+def _shutdown_daemon():
+    """退出 cua-driver serve 守护进程（2026-09-14 用户确认：本机仅本项目使用，
+    需要时 ensure_daemon 会自动重新拉起）。正则锚定进程名开头，避免误匹配
+    无关命令行（2026-09-14 复审 Minor）；单源 ima_common.DAEMON_PROC_PATTERN，
+    与探活 is_daemon_running 同款。"""
+    try:
+        probe = subprocess.run(["pgrep", "-f", DAEMON_PROC_PATTERN], capture_output=True)
+        if probe.returncode != 0:
+            log("🧹 收尾：cua-driver 守护进程未在运行，跳过")
+            return
+        result = subprocess.run(["pkill", "-f", DAEMON_PROC_PATTERN], capture_output=True)
+        if result.returncode != 0:
+            stderr = (result.stderr or b"").decode(errors="replace").strip()
+            log(f"⚠️  收尾：退出 cua-driver 失败 rc={result.returncode} {stderr[:200]}")
+        else:
+            log("🧹 收尾：已退出 cua-driver 守护进程")
+    except (subprocess.TimeoutExpired, OSError) as e:
+        log(f"⚠️  收尾：退出 cua-driver 失败（不影响运行结果）: {e}")
+
+
 def cleanup_gui_apps(interactive: bool = False):
     """运行收尾：逐个退出 GUI 应用。
 
-    - interactive=True（TTY 手动运行）直接跳过，不强退用户正在用的应用；
+    - interactive=True（TTY 手动运行）跳过 GUI 应用，不强退用户正在用的
+      应用；但本轮亲手拉起的 cua-driver daemon 仍会收掉（不常驻原则，
+      2026-12-26）——复用的（运行前就在的）daemon 不动；
     - 退出前先 pgrep 探活：对未运行的应用发 `tell ... to quit` 会把它启动
       （AppleScript 经典坑，2026-09-14 评审 Important）；
     - 检查 osascript 返回码/stderr（TCC 自动化权限被拒时不能无感）；
     - best-effort：单个失败不阻塞其余、不影响退出码。
     """
     if interactive:
-        log("🧹 收尾：交互模式跳过（避免强退正在使用的应用；无人值守运行不受影响）")
+        log("🧹 收尾：交互模式跳过 GUI 应用（避免强退正在使用的应用；无人值守运行不受影响）")
+        if _DAEMON_OWNED_BY_THIS_RUN:
+            log("🧹 收尾：交互模式——本轮亲手拉起的 cua-driver daemon 仍会收掉（不常驻）")
+            _shutdown_daemon()
+        else:
+            log("🧹 收尾：cua-driver daemon 非本轮拉起，保留")
         return
     for app in GUI_APPS_TO_QUIT:
         try:
@@ -1361,31 +1398,17 @@ def cleanup_gui_apps(interactive: bool = False):
                 log(f"⚠️  收尾：{app} 退出后仍在运行（可能有未保存/确认对话框阻塞），需手动处理")
         except (subprocess.TimeoutExpired, OSError) as e:
             log(f"⚠️  收尾：退出 {app} 失败（不影响运行结果）: {e}")
-    # cua-driver serve 守护进程也一并收尾（2026-09-14 用户确认：本机仅本项目
-    # 使用，需要时 ensure_daemon 会自动重新拉起）。正则锚定进程名开头，
-    # 避免误匹配无关命令行（2026-09-14 复审 Minor）。
-    daemon_pattern = r"^(.*/)?cua-driver serve"
-    try:
-        probe = subprocess.run(["pgrep", "-f", daemon_pattern], capture_output=True)
-        if probe.returncode != 0:
-            log("🧹 收尾：cua-driver 守护进程未在运行，跳过")
-            return
-        result = subprocess.run(["pkill", "-f", daemon_pattern], capture_output=True)
-        if result.returncode != 0:
-            stderr = (result.stderr or b"").decode(errors="replace").strip()
-            log(f"⚠️  收尾：退出 cua-driver 失败 rc={result.returncode} {stderr[:200]}")
-        else:
-            log("🧹 收尾：已退出 cua-driver 守护进程")
-    except (subprocess.TimeoutExpired, OSError) as e:
-        log(f"⚠️  收尾：退出 cua-driver 失败（不影响运行结果）: {e}")
+    # cua-driver serve 守护进程也一并收尾：无人值守运行一律清掉
+    _shutdown_daemon()
 
 
 # ==================== 主函数 ====================
 
 def main():
     # reset 单次 run 内 nav restart 预算计数，保证每次 main 运行独立（原 code review #3）
-    global _NAV_RESTARTS_THIS_RUN
+    global _NAV_RESTARTS_THIS_RUN, _DAEMON_OWNED_BY_THIS_RUN
     _NAV_RESTARTS_THIS_RUN = 0
+    _DAEMON_OWNED_BY_THIS_RUN = False
 
     # 文件锁防止并发执行
     lock_fd = open(LOCK_FILE, "w")
@@ -1482,13 +1505,17 @@ def main():
     else:
         log(f"⚠️ 锁屏预检通道异常，保守放行（{lock_detail}）")
 
-    # 确保 cua-driver daemon 运行
+    # 确保 cua-driver daemon 运行。dry-run 只读盘、不导航，不需要 daemon，也不
+    # 拉起（拉起了收尾也会跳过，留成孤儿）——日志须如实区分，不能无条件打
+    # 「运行中」（2026-12-26 评审 Minor：dry-run 槽也打这行，149 次里约 2 次是假的）
     if not args.dry_run:
         if not ensure_daemon():
             log("❌ 无法启动 cua-driver daemon")
             sys.exit(1)
-
-    log("✅ cua-driver daemon 运行中")
+        log("✅ cua-driver daemon 运行中"
+            + ("（本轮拉起，收尾时退出）" if _DAEMON_OWNED_BY_THIS_RUN else "（复用已在运行的）"))
+    else:
+        log("ℹ️  预览模式不拉起 cua-driver daemon（只读盘、不导航）")
 
     # URL 规范化入口自检：避免 normalize_url 改格式后旧 DB 未迁移导致重复入库。
     # 必须先 init_database 自建 schema（fresh DB / 首次安装 / DB 被删场景），

@@ -174,6 +174,9 @@ def _reset_saver_clipper_state(monkeypatch):
     monkeypatch.setattr(sv, "_LAST_CLIPPER_POPUP", None)
     monkeypatch.setattr(sv, "_SHELL_CLIP_REMOVED", False)
     sv._SHELL_GUARD_REPORTED.clear()  # 守卫打印去重集合：跨用例清空，各用例独立成 run
+    # daemon 收尾所有权（2026-12-26 评审 M-2）：test_migration_review_fixes 会写
+    # _DAEMON_WE_STARTED，不重置会泄漏到后续用例
+    monkeypatch.setattr(sv, "_DAEMON_WE_STARTED", None)
 
 
 @pytest.fixture(autouse=True)

@@ -152,6 +152,8 @@ def test_shared_word_table_single_source():
     # 阈值防误杀语义：长正文含拦截文案不误判
     assert ima_common.detect_deleted_reason("正文" * 200 + "此内容因违规无法查看") is None
     assert ima_common.detect_deleted_reason("此内容因违规无法查看") == "违规不可查看"
+    assert ima_common.detect_deleted_reason("根据作者隐私设置，无法查看该内容") == "作者隐私设置"
+    assert ima_common.detect_deleted_reason("根据作者隐私设置" + "正文" * 200) is None
     assert ima_common.detect_deleted_reason("") is None
 
 

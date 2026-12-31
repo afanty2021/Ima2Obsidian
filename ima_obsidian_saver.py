@@ -463,10 +463,11 @@ def mark_saved(article_id: int, published_date: str = None):
 def mark_deleted(article_id: int):
     """把文章标记为「永久不可恢复」：status 改为 'deleted'，永久跳出待保存队列。
 
-    涵盖三类页面（行为一致，DB 不区分）：
+    涵盖四类页面（行为一致，DB 不区分）：
       - 发布者删除（该内容已被发布者删除）
       - 违规不可查看（此内容因违规已删除 / 此内容因违规无法查看）
       - 账号屏蔽（此账号已被屏蔽，内容无法查看）
+      - 作者隐私设置（根据作者隐私设置，无法查看该内容）
 
     与 mark_saved 不同——永久不可恢复是终态，不写 obsidian_saved（保持其 0/NULL 语义
     即「从未成功保存过」），仅改 status。所有待保存查询（get_unsaved_articles /
@@ -1562,7 +1563,7 @@ def _deleted_reason(snapshot: Optional[dict]) -> Optional[str]:
     """永久不可恢复页判定 + reason 映射（单源实现）。
 
     返回 None ⇔ 非删除页（含普通文章、验证页、空快照）；返回 reason 字符串 ⇔ 是
-    永久不可恢复页（发布者删除 / 违规不可查看 / 账号屏蔽）。
+    永久不可恢复页（发布者删除 / 违规不可查看 / 账号屏蔽 / 作者隐私设置）。
 
     判定：len(body) < `_DELETED_REASON_LEN_THRESHOLD`（100）阈值 + _DELETED_REASON_MAP
     关键词子串匹配（k in body，非正则）。只查 body（snapshot['text']），不并 title——
@@ -2289,7 +2290,7 @@ def save_one_article(
 
     - 'saved'：文件已落盘并改名，date_str 为用于命名的 YYMMDD（调用方传给 mark_saved）
     - 'failed'：未落盘（验证页/未找到文件等可重试失败），date_str=None，下次自动重试
-    - 'deleted'：永久不可恢复页（发布者删除/违规不可查看/账号屏蔽），date_str=None（调用方调 mark_deleted）
+    - 'deleted'：永久不可恢复页（发布者删除/违规不可查看/账号屏蔽/作者隐私设置），date_str=None（调用方调 mark_deleted）
     调用方据 status 分流：saved→mark_saved，deleted→mark_deleted，failed→仅计数。
     """
     global _LAST_FAILURE_SIGNATURE, _SHELL_CLIP_REMOVED
@@ -2356,7 +2357,7 @@ def save_one_article(
             time.sleep(WAIT_CLOSE_TAB)
             return "failed", None
 
-    # 2.55 永久不可恢复页检测（发布者删除 / 违规不可查看 / 账号屏蔽）：命中即短路返回，不触发 quick_clip
+    # 2.55 永久不可恢复页检测（发布者删除 / 违规不可查看 / 账号屏蔽 / 作者隐私设置）：命中即短路返回，不触发 quick_clip
     #   （此类页 quick_clip 只会 0 落盘；保持未保存会被每次运行反复打开 → failed_count 假告警）
     body = (snap or {}).get("text") or ""  # PR #6 review #5：提取一次，下游复用
     # 渐进验证：<_DELETED_REASON_LEN_THRESHOLD 字阈值对真实屏蔽/违规页是否有效（spec §5 + v7 §3.1）

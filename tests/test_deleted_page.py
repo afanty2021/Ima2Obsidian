@@ -35,6 +35,16 @@ class TestDeletedReason:
         """body 含「此账号已被屏蔽」（前缀匹配）→ '账号被屏蔽'"""
         assert saver._deleted_reason({"text": "此账号已被屏蔽，内容无法查看"}) == "账号被屏蔽"
 
+    def test_hit_author_privacy_setting(self):
+        """body 含「根据作者隐私设置」（第 5 条前缀匹配）→ '作者隐私设置'"""
+        assert saver._deleted_reason({"text": "根据作者隐私设置，无法查看该内容"}) == "作者隐私设置"
+
+    def test_long_article_with_privacy_phrase_not_deleted(self):
+        """合法长文章 body 引用「根据作者隐私设置」→ 不误判（阈值防误杀）"""
+        long_body = "根据作者隐私设置，本文讨论了账号可见范围的设置方式。" + "详细分析" * 30
+        assert len(long_body) > 100
+        assert saver._deleted_reason({"text": long_body}) is None
+
     def test_miss_normal_article(self):
         """正常文章 body 不命中"""
         assert saver._deleted_reason({"title": "别只循环听英文歌", "text": "正文内容"}) is None
